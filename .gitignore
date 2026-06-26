@@ -1,0 +1,51 @@
+# Raw and generated data directories
+/Source_Data/*
+!/Source_Data/README.md
+!/Source_Data/.gitkeep
+
+/Prepped_Data/*
+!/Prepped_Data/README.md
+!/Prepped_Data/.gitkeep
+
+# Large/tabular/binary data artifacts
+*.csv
+*.tsv
+*.xlsx
+*.xls
+*.rds
+*.RDS
+*.rda
+*.Rda
+*.Rdata
+*.RData
+*.zip
+*.gz
+
+# Allow lightweight manifest templates
+!docs/
+!docs/data_manifest_template.csv
+!data_manifest_template.csv
+
+# R and RStudio session files
+.Rhistory
+.RData
+.RDataTmp
+.Ruserdata
+.Rapp.history
+.Rproj.user/
+*.Rout
+*.Rcheck/
+
+# Rendered/intermediate notebook outputs
+*.html
+*_files/
+*.log
+*.knit.md
+*.utf8.md
+
+# OS/editor clutter
+.DS_Store
+.AppleDouble
+.LSOverride
+Thumbs.db
+.vscode/
