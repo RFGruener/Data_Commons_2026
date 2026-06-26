@@ -1,0 +1,145 @@
+---
+title: "Prep DepMap RNA-Seq Data"
+author:
+  - "Robert Gruener"
+date: "date_created: 09/01/2025 <br> date_edited: `r format(Sys.time(), '%d %B, %Y')`"
+---
+
+# Objectives:
+
+The goal of this file is to: 
+
+* Harmonize DepMap RNA-Seq Files
+* Convert DepMap model IDs to the lab-standard `CCL_ID` row identifiers
+* Save a prepped matrix with rows as CCLs and columns as genes
+* Check for duplicate gene identifiers. If future source files contain duplicate
+  genes, those values should be averaged or otherwise resolved before saving the
+  matrix. The current DepMap source file used here does not contain duplicate
+  gene columns.
+
+The current source file is DepMap's protein-coding stranded RNA-seq file:
+`OmicsExpressionProteinCodingGenesTPMLogp1Stranded.csv`. Values are used as
+provided by DepMap (`TPMLogp1`; no value transformation is applied in this prep
+script).
+
+Rows in the saved matrix use `CCL_ID`, not `DepMap_ID`. This is intentional:
+`CCL_ID` is human-readable and unique by Cellosaurus RRID. To map matrix rows
+back to DepMap IDs, use
+`Prepped_Data/Meta/CCL_meta/CCLmeta_2025_prepped_RFG.csv`.
+
+```{r, include=FALSE}
+knitr::opts_chunk$set(message = FALSE, warning = FALSE)
+knitr::opts_knit$set(root.dir = here::here())
+knitr::opts_chunk$set(warning = FALSE, message = FALSE, cache = T)
+library(here)
+library(tidyverse)
+library(readxl)
+library(matrixStats)
+
+# Read in CCL meta data
+meta_CCL <- read_rds(file = here("./Prepped_Data/Meta/CCL_meta/CCLmeta_2025_prepped_RFG.rds"))
+```
+
+
+```{r}
+expression_source_file <- "Source_Data/DepMap/Omics/Gene-Expression/OmicsExpressionProteinCodingGenesTPMLogp1Stranded.csv"
+expression_units <- "TPMLogp1"
+
+transcriptomics_depmap <- read_csv(here(expression_source_file))
+
+colnames(transcriptomics_depmap)[1] <- "DepMap_ID"
+```
+
+
+## Check for duplicates
+
+```{r}
+duplicate_depmap_ids <- duplicated(transcriptomics_depmap$DepMap_ID)
+duplicate_gene_columns <- duplicated(colnames(transcriptomics_depmap)[-1])
+
+if(any(duplicate_depmap_ids)) {
+  warning("Duplicate DepMap_IDs detected in the RNA-seq source file.")
+}
+
+if(any(duplicate_gene_columns)) {
+  warning("Duplicate gene column names detected in the RNA-seq source file.")
+}
+```
+
+
+## Convert to matrix 
+
+```{r}
+convert.to.matrix <- function(df){
+  temp <- dplyr::select_if(df, is.numeric) #removes any non-numeric columns
+  temp <- as.matrix(temp) #makes it a matrix
+  row.names(temp) <- dplyr::pull(df, 1) #sets the first column of the original df to be the row.names
+  return(temp)
+  
+}
+
+depmap_to_ccl_map <- meta_CCL %>% 
+  select(CCL_ID, DepMap_ID) %>% 
+  drop_na(DepMap_ID)
+
+unmapped_depmap_ids <- transcriptomics_depmap %>% 
+  anti_join(depmap_to_ccl_map, by = "DepMap_ID") %>% 
+  select(DepMap_ID)
+
+# Check these unmapped models to make sure filtering them out is accurate.
+# View(unmapped_depmap_ids)
+
+mapped_expression <- transcriptomics_depmap %>% 
+  left_join(depmap_to_ccl_map, by = "DepMap_ID") %>% 
+  select(CCL_ID, everything(), -DepMap_ID) %>% 
+  drop_na(CCL_ID) 
+
+expression_mat <- convert.to.matrix(mapped_expression)
+
+```
+
+## Check model mapping
+
+DepMap models that do not map to a `CCL_ID` are not included in the saved
+matrix. These are likely less useful for downstream perturbation modeling, but
+this should be checked when adding new response datasets.
+
+```{r}
+source_model_n <- n_distinct(transcriptomics_depmap$DepMap_ID)
+mapped_model_n <- nrow(mapped_expression)
+unmapped_model_n <- source_model_n - mapped_model_n
+
+tibble(
+  Source_DepMap_Models = source_model_n,
+  Models_With_CCL_ID = mapped_model_n,
+  Models_Without_CCL_ID = unmapped_model_n
+)
+```
+
+## Minimal prep expression filter
+
+Keep genes expressed in at least 5% of mapped samples. This removes genes that
+are almost entirely unexpressed while keeping heavier expression filtering in
+the RFG filtering script.
+
+```{r}
+min_expressed_samples <- ceiling(nrow(expression_mat) * 0.05)
+expressed_in_min_samples <- colSums(expression_mat > 0, na.rm = TRUE) >= min_expressed_samples
+
+table(expressed_in_min_samples)
+
+expression_mat <- expression_mat[, expressed_in_min_samples]
+```
+
+## Save 
+
+```{r}
+attr(expression_mat, "source_file") <- expression_source_file
+attr(expression_mat, "expression_units") <- expression_units
+attr(expression_mat, "row_identifier") <- "CCL_ID"
+attr(expression_mat, "row_mapping_file") <- "Prepped_Data/Meta/CCL_meta/CCLmeta_2025_prepped_RFG.csv"
+
+write_rds(expression_mat, file = here("Prepped_Data/Omics/GeneExpressionMat_DepMap25Q2_prepped.rds"))
+write.csv(expression_mat, file = here("Prepped_Data/Omics/GeneExpressionMat_DepMap25Q2_prepped.csv"))
+
+```

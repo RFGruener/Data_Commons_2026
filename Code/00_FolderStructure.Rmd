@@ -1,0 +1,116 @@
+---
+title: "Download DepMap Data"
+author: "Robert Gruener"
+date: "date_created: 06/07/2025" 
+date_edited: !r format(Sys.time(), '%d %B, %Y')
+---
+
+# Objectives:
+
+The goal of this file is to:
+ * Simply create the folder structure to put the data in
+
+# Set Up
+
+```{r include=FALSE}
+knitr::opts_knit$set(root.dir = here::here())
+knitr::opts_chunk$set(warning = FALSE, message = FALSE, cache = T)
+library(here)
+```
+
+# Make Source Folders
+
+## DepMap
+
+```{r create directory structure}
+dir.create(here("Source_Data"))
+dir.create(here("Source_Data/DepMap"))
+
+dir.create(here("Source_Data/DepMap/Omics"))
+dir.create(here("Source_Data/DepMap/Omics/Gene-Expression"))
+dir.create(here("Source_Data/DepMap/Omics/Mutation"))
+
+dir.create(here("Source_Data/DepMap/Perturbations/"))
+dir.create(here("Source_Data/DepMap/Perturbations/DepMap-Processed"))
+dir.create(here("Source_Data/DepMap/Perturbations/Raw-CTRPv2-Data"))
+
+dir.create(here("Source_Data/DepMap/CCL_MetaData"))
+
+```
+
+
+## Sanger
+```{r create directory structure}
+dir.create(here("Source_Data/Sanger"))
+
+dir.create(here("Source_Data/Sanger/Omics"))
+dir.create(here("Source_Data/Sanger/Omics/Gene-Expression"))
+dir.create(here("Source_Data/Sanger/Omics/Mutation"))
+
+dir.create(here("Source_Data/Sanger/Perturbations/"))
+
+dir.create(here("Source_Data/Sanger/CCL_MetaData"))
+
+```
+
+## Simplicity
+
+```{r create directory structure}
+dir.create(here("Source_Data/Simplicity"))
+
+dir.create(here("Source_Data/Simplicity/MetaData"))
+
+dir.create(here("Source_Data/Simplicity/Reprocessed-Perturbation"))
+
+```
+
+## Cellosaurus
+
+```{r create directory structure}
+dir.create(here("Source_Data/Cellosaurus"))
+```
+
+## Other
+
+```{r create directory structure}
+dir.create(here("Source_Data/Other"))
+```
+
+
+# Make Prepped_Data Folder
+
+```{r}
+dir.create(here("Prepped_Data"))
+```
+
+
+## Meta Data
+
+```{r}
+dir.create(here("Prepped_Data/Meta"))
+
+dir.create(here("Prepped_Data/Meta/CCL_meta"))
+dir.create(here("Prepped_Data/Meta/CCL_meta/Extra"))
+dir.create(here("Prepped_Data/Meta/Omics_meta"))
+dir.create(here("Prepped_Data/Meta/Perturbation_meta"))
+
+```
+
+
+## Omics Data
+```{r create directory structure}
+dir.create(here("Prepped_Data/Omics"))
+```
+
+## Perturbation Data
+
+```{r create directory structure}
+dir.create(here("Prepped_Data/Perturbation"))
+```
+
+
+
+```{r}
+#' Print the sessiion to aid reproducibilty.
+print(sessionInfo())
+```

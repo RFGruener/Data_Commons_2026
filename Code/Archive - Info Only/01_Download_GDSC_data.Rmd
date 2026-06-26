@@ -1,0 +1,40 @@
+---
+title: "Download GDSC Data"
+output: html_notebook
+author:
+  - "Robert Gruener"
+date: "date_created: 05/07/2020 <br> date_edited: `r format(Sys.time(), '%d %B, %Y')`"
+---
+
+Most of this stuff is noted in the ReadMe as well
+
+
+
+
+```{r include=FALSE}
+knitr::opts_chunk$set(warning = FALSE, message = FALSE, cache = T)
+```
+
+
+#### Download the data from GDSC. 
+
+The current release of the GDSC data can be found [here](ftp://ftp.sanger.ac.uk/pub/project/cancerrxgene/releases/current_release). However, while this link should always update to the latest release, the file's name changes often enough to make it difficult to script. Below, we use the actual release number (if you want the current release, change that file)
+
+
+```{r downloading GDSC IC50 data}
+dir.create("../../a_DataIn/GDSC")
+download.file(url = "ftp://ftp.sanger.ac.uk/pub/project/cancerrxgene/releases/release-8.2/GDSC2_fitted_dose_response_25Feb20.xlsx",
+                destfile = "../../a_DataIn/GDSC/GDSC_IC50_Feb2020.xlsx", mode = "wb")
+
+
+```
+
+
+NB: Can find the GDSC expression data [at this link](https://www.cancerrxgene.org/gdsc1000/GDSC1000_WebResources//Data/preprocessed/Cell_line_RMA_proc_basalExp.txt.zip )
+However, this information wasn't updated any since 2016 and the 2016 data is already packaged into this version of pRRophetic as cgp2016ExprRma, so we will just call the data from pRRophetic. (True as of 9/2019)
+
+
+```{r}
+#' Print the sessiion to aid reproducibilty.
+print(sessionInfo())
+```

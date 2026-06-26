@@ -1,0 +1,99 @@
+---
+title: "Prep CTRPv2 Drug Response Data"
+author:
+  - "Robert Gruener"
+date: "date_created: 09/01/2025 <br> date_edited: `r format(Sys.time(), '%d %B, %Y')`"
+---
+
+# Objectives:
+
+The goal of this file is to: 
+
+* Harmonize DepMap RNA-Seq Files
+
+```{r, include=FALSE}
+knitr::opts_chunk$set(message = FALSE, warning = FALSE)
+knitr::opts_knit$set(root.dir = here::here())
+knitr::opts_chunk$set(warning = FALSE, message = FALSE, cache = T)
+library(here)
+library(tidyverse)
+library(readxl)
+
+# Read in CCL meta data
+meta_CCL <- read_rds(file = here("./Prepped_Data/Meta/CCL_meta/CCLmeta_2025_prepped_RFG.rds"))
+```
+
+
+```{r}
+CTRP_simplicity <- read_tsv(here("Source_Data/Simplicity/Reprocessed-Perturbation/CTRPv2_Results_v1.0.tsv"))
+```
+
+
+```{r}
+prep_simplicity <-  CTRP_simplicity %>%
+  mutate(
+    cell_line = str_extract(Key, "^[^\\(]+") %>% str_trim(),
+    RRID = str_extract(Key, "CVCL_[0-9]+"),
+    Drug = str_extract(Key, "(?<=:\\|:).*")
+  ) 
+
+table(is.na(prep_simplicity$AUC_all_ccl_CTRPv2_conc))
+
+```
+
+There are a lot of values where the AUC is listed as NA
+
+```{r}
+table(is.na(prep_simplicity$RSE[is.na(prep_simplicity$AUC_all_ccl_CTRPv2_conc)] )) 
+
+quantile(prep_simplicity$RSE[is.na(prep_simplicity$AUC_all_ccl_CTRPv2_conc)], probs = seq(0 , 1, 0.1), na.rm = TRUE) 
+quantile(prep_simplicity$RSE[!is.na(prep_simplicity$AUC_all_ccl_CTRPv2_conc)], probs = seq(0 , 1, 0.1), na.rm = TRUE) 
+
+```
+
+Very clearly, if AUC value is missing (NA), it is because the RSE is above 0.2. Not sure if that was something Alex did on purpose or not. Anyway, it is messy data there and there is nothing I can do about it (to try to fill in the value)
+
+### NA - Drugs
+Are any drugs over-represented in the NA values? 
+
+```{r}
+bad_drugs <- prep_simplicity %>% filter(is.na(AUC_all_ccl_CTRPv2_conc))
+length(unique(bad_drugs$Drug)) #All drugs are represented
+hist(table(bad_drugs$Drug)) #But some are definitely more represented than others
+
+#what about proportions 
+
+count_bad_drugs <- bad_drugs %>% count(Drug, name = "Bad")
+count_all_data <- prep_simplicity %>% count(Drug, name = "Total")
+
+percent_bad <- full_join(count_all_data, count_bad_drugs) %>% 
+  mutate(percentage_bad = Bad/Total)
+
+hist(percent_bad$percentage_bad)
+percent_bad %>% arrange(desc(percentage_bad)) %>% slice_head(n = 30) #not great to see paclitaxel honestly...
+
+```
+
+### Cell Lines
+Are any cell lines over-represented in the NA values? 
+
+```{r}
+bad_cells <- prep_simplicity %>% filter(is.na(AUC_all_ccl_CTRPv2_conc))
+
+length(unique(bad_drugs$RRID)) 
+length(unique(prep_simplicity$RRID)) #All cell lines are represented
+hist(table(bad_cells$RRID)) #But some are definitely more represented than others
+
+#what about proportions 
+
+count_bad_cell_line <- bad_cells %>% count(RRID, name = "Bad")
+count_all_cell_line <- prep_simplicity %>% count(RRID, name = "Total")
+
+cell_percent_bad <- full_join(count_all_cell_line, count_bad_cell_line) %>% 
+  mutate(percentage_bad = Bad/Total)
+
+hist(cell_percent_bad$percentage_bad)
+cell_percent_bad %>% arrange(desc(percentage_bad)) %>% slice_head(n = 30) 
+```
+
+

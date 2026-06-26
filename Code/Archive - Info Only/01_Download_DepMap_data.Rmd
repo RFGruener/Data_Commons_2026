@@ -1,0 +1,82 @@
+---
+title: "Download DepMap Data"
+author: "Robert Gruener"
+date: "date_created: 06/07/2025" 
+date_edited: !r format(Sys.time(), '%d %B, %Y')
+---
+
+# Objectives:
+
+The goal of this file is to:
+ * Download the cell line screening data from DepMap
+ * Download the RNA-Seq information from DepMap
+ 
+# Set Up
+
+```{r include=FALSE}
+knitr::opts_knit$set(root.dir = here::here())
+knitr::opts_chunk$set(warning = FALSE, message = FALSE, cache = T)
+library(here)
+library(tidyverse)
+library(downloader) 
+```
+
+
+```
+
+### Extra
+
+Don't worry about it unless you want. It is archival information to show my struggling. This is all r code, but the r was removed from the brackets
+
+
+#### Download DepMap Omics Data
+
+If you did want to programmatically, you could use this. But it would probably be better to make a shell script that utilized wget. This will timeout before it is finished downloading. 
+```{}
+#Download CCLE Data 
+download.file(url = "https://plus.figshare.com/ndownloader/files/51065378", 
+              destfile = here("./Source_Data/DepMap/Omics/Gene-Expression/GeneExpression-log2TPMp1_DepMap_24Q4_original.csv"))
+```
+
+I could even imagine doing something like this where you get the available files, find the ones you want and then download them in order. However, they change file names from time to time. So I gave up on that too. 
+```{}
+download("https://depmap.org/portal/api/download/files", 
+        destfile = "./Source_Data/DepMap/Available_Files.csv")
+
+
+Available_Files <- read_csv("Source_Data/DepMap/Available_Files.csv")
+View(Available_Files)
+```
+
+
+#### Old CTRP Data
+Alex's script contains files for downloading the raw read counts from CCLE. While the analysis on those proved unnecessary (in my opinion), they are below for reference. 
+
+To make this back into a R chunk, just type r at the start of the chunk: i.e.  ```{r Extra...
+```{ Extra and Old CCLE/CTRP files}
+
+#CTRP Data
+temp.zip <- tempfile()
+download.file(url = "ftp://caftpd.nci.nih.gov/pub/OCG-DCC/CTD2/Broad/CTRPv2.0_2015_ctd2_ExpandedDataset/CTRPv2.0_2015_ctd2_ExpandedDataset.zip",
+              "./a_DataIn/CTRP.zip") 
+unzip("./a_DataIn/CTRP.zip", exdir = "./a_DataIn/CTRPv2")
+unlink("./a_DataIn/CTRP.zip")
+
+#Download CCLE Data 
+download.file(url = "https://data.broadinstitute.org/ccle/CCLE_DepMap_18Q2_RNAseq_RPKM_20180502.gct", 
+              destfile = "./a_DataIn/CCLE/CCLE_RPKM.gct")
+
+
+######## Commenting Out other Download Files That Alex Used, since these files will not be used
+
+download.file(url = "https://data.broadinstitute.org/ccle/CCLE_DepMap_18Q2_RNAseq_reads_20180502.gct",
+       destfile = "./a_DataIn/CCLE/CCLE_RNAseq_reads.gct")
+download.file(url = "https://data.broadinstitute.org/ccle_legacy_data/mRNA_expression/CCLE_Expression_Entrez_2012-09-29.gct",
+             destfile = "./a_DataIn/CCLE/CCLE_ExpressionEntrez.gct")
+
+```
+
+```{r}
+#' Print the sessiion to aid reproducibilty.
+print(sessionInfo())
+```

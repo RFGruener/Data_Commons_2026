@@ -1,0 +1,91 @@
+---
+title: "Prep DepMap DEMETER2 RNAi Screen"
+author:
+  - "Robert Gruener"
+date: "date_created: 09/01/2025 <br> date_edited: `r format(Sys.time(), '%d %B, %Y')`"
+editor_options: 
+  markdown: 
+    wrap: 72
+---
+
+# Objectives:
+
+The goal of this file is to:
+
+-   Prep and harmonize DepMap DEMETER2 RNAi data
+
+```{r, include=FALSE}
+knitr::opts_chunk$set(message = FALSE, warning = FALSE)
+knitr::opts_knit$set(root.dir = here::here())
+knitr::opts_chunk$set(warning = FALSE, message = FALSE, cache = T)
+library(here)
+library(tidyverse)
+library(readxl)
+
+# Read in CCL meta data
+meta_CCL <- read_rds(file = here("./Prepped_Data/Meta/CCL_meta/CCLmeta_2025_prepped_RFG.rds"))
+```
+
+# Perturbations - RNAi
+
+## Load DEMETER2 data
+
+```{r}
+demeter2 <- read_csv(here("Source_Data/DepMap/Perturbations/DepMap-Processed/RNAi_(Achilles+DRIVE+Marcotte,_DEMETER2)_subsetted.csv"))
+
+colnames(demeter2)[1] <- "DepMap_ID"
+
+#convert CCL depmap names to RRID 
+
+RNAi <- meta_CCL %>% select(CCL_ID, DepMap_ID) %>% left_join(demeter2, .) %>% select(CCL_ID, everything(), -DepMap_ID)
+
+```
+
+## Get Druggable Proteins
+
+Using the Protein Atlas's list, identify proteins that are druggable
+
+```{r}
+FDA_approved_proteins <- read_tsv(file = here("Source_Data/Other/Human_Protein_Atlas/protein_class_FDA.tsv"))
+
+Drug_potential_proteins <- read_tsv(file = here("Source_Data/Other/Human_Protein_Atlas/protein_class_Potential.tsv"))
+
+FDA_targets <- FDA_approved_proteins$Gene
+potential_targets <- Drug_potential_proteins$Gene
+
+druggable_proteins <- c(FDA_targets, potential_targets)
+
+```
+
+## Format the Data
+
+First convert RNAi to a matrix to work with it more easily
+
+```{r}
+RNAi <- RNAi %>% drop_na(CCL_ID)
+
+convert.to.matrix <- function(df){
+  temp <- dplyr::select_if(df, is.numeric) #removes any non-numeric columns
+  temp <- as.matrix(temp) #makes it a matrix
+  row.names(temp) <- dplyr::pull(df, 1) #sets the first column of the original df to be the row.names
+  return(temp)
+  
+}
+
+mat_demeter <- convert.to.matrix(RNAi)
+```
+
+## Save the prepped data
+
+```{r}
+save(mat_demeter, FDA_targets, potential_targets, 
+     file = here("Prepped_Data/Perturbation/DEMETER2_DepMap_25Q2_prepped.Rdata"))
+
+write.csv(mat_demeter, 
+          file = here("Prepped_Data/Perturbation/DEMETER2_DepMap_25Q2_prepped.csv"))
+```
+
+Subset RNAi to list so the KD information has a knockdown effect in at
+least 5 CCLs (KD effect of -0.5 or greater), has enough cell lines, is
+variable enough, and has druggable protein list.
+

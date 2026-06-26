@@ -1,0 +1,345 @@
+---
+title: "Clean CTRP Screening Data and CCLE RNA-Seq"
+author:
+  - "Robert Gruener"
+date: "date_created: 09/01/2025 <br> date_edited: `r format(Sys.time(), '%d %B, %Y')`"
+---
+
+# Objectives:
+
+The goal of this file is to: 
+
+* Clean and harmonize CTRP phenotype (AUC) data and CCLE RNA-Seq Files
+
+
+```{r, include=FALSE}
+knitr::opts_chunk$set(message = FALSE, warning = FALSE)
+knitr::opts_knit$set(root.dir = here::here())
+knitr::opts_chunk$set(warning = FALSE, message = FALSE, cache = T)
+library(here)
+library(tidyverse)
+library(readxl)
+
+# Read in CCL meta data
+meta_CCL <- read_rds(file = here("./Prepped_Data/Meta/CCL/CCLmeta_cellosuarus_2025_RFG.rds"))
+```
+
+
+# Perturbations - RNAi 
+
+## Load DEMETER2 data
+```{r}
+demeter2 <- read_csv(here("Source_Data/DepMap/Perturbations/DepMap-Processed/RNAi_(Achilles+DRIVE+Marcotte,_DEMETER2)_subsetted.csv"))
+
+colnames(demeter2)[1] <- "DepMap_ID"
+
+#convert CCL depmap names to RRID 
+
+RNAi <- meta_CCL %>% select(CCL_ID, DepMap_ID) %>% left_join(demeter2, .) %>% select(CCL_ID, everything(), -DepMap_ID)
+
+```
+
+# Get Druggable Proteins
+Using the Protein Atlas's list, identify proteins that are druggable
+```{r}
+FDA_approved_proteins <- read_tsv(file = here("Source_Data/Other/Human_Protein_Atlas/protein_class_FDA.tsv"))
+
+Drug_potential_proteins <- read_tsv(file = here("Source_Data/Other/Human_Protein_Atlas/protein_class_Potential.tsv"))
+
+FDA_targets <- FDA_approved_proteins$Gene
+potential_targets <- Drug_potential_proteins$Gene
+
+druggable_proteins <- c(FDA_targets, potential_targets)
+
+```
+
+
+## Clean the Data
+
+First convert RNAi to a matrix to work with it more easily 
+
+```{r}
+RNAi <- RNAi %>% drop_na(CCL_ID)
+
+convert.to.matrix <- function(df){
+  temp <- dplyr::select_if(df, is.numeric) #removes any non-numeric columns
+  temp <- as.matrix(temp) #makes it a matrix
+  row.names(temp) <- dplyr::pull(df, 1) #sets the first column of the original df to be the row.names
+  return(temp)
+  
+}
+
+mat_demeter <- convert.to.matrix(RNAi)
+```
+
+
+Subset RNAi to list so the KD information has a knockdown effect in at least 5 CCLs (KD effect of -0.5 or greater), has enough cell lines, is variable enough, and has druggable protein list. 
+
+## KD Effect, kept "housekeeping"
+
+```{r}
+#first get the genes that have at least 5 CCL with a KD effect of at least -0.5
+genes_with_KD_effects <- colSums(mat_demeter <= -0.5, na.rm = TRUE) >= 5
+
+#check how many genes this is: 7716, about 46% of the values remaining, which is a good first filter, I think 
+sum(genes_with_KD_effects)
+sum(genes_with_KD_effects)/length(genes_with_KD_effects)
+
+FDA_targets_KD_effects <- genes_with_KD_effects[names(genes_with_KD_effects) %in% FDA_targets]
+table(FDA_targets_KD_effects) #interestingly, this would also remove about half of all the FDA approved targets off the bat
+
+#mat_demeter <- mat_demeter[, genes_with_KD_effects]
+
+#next, remove genes where the median is less than -1, because that means it is probably a housekeeping gene
+#plot all medians
+medians <- apply(mat_demeter[, genes_with_KD_effects], MARGIN = 2, median, na.rm = TRUE) 
+hist(medians)
+
+#okay, here are some things we would want it to look like
+# medians[names(medians) == "PIK3CA"]
+hist(mat_demeter[, "EGFR"]) #median value is -0.0225
+hist(mat_demeter[, "KRAS"]) #median value is -0.122
+hist(mat_demeter[, "PIK3CA"]) #median value is -0.160
+hist(mat_demeter[, "MTOR"]) #median value is -0.564
+hist(mat_demeter[, "XPO1"]) #median value is -0.564
+#oh, actually, we can use the druggable targets medians to see some things
+med_druggable <- medians[names(medians) %in% druggable_proteins]
+hist(med_druggable)
+#wow, surprisingly this histogram and all the histogram is really similar... what about FDA approved drugs? 
+med_FDA_drugs <- medians[names(medians) %in% FDA_targets]
+hist(med_FDA_drugs)
+
+#okay a bit squished, but it honestly doesn't look too bad. 
+
+min(medians)
+min(med_druggable)
+min(med_FDA_drugs)
+
+#and the median value isn't all that different among those. I'll not filter out things with too low a median value then I guess, but it might be something to think about in the future. 
+
+#another way of looking at this would be to see if something like 90% of the values are below -0.5
+
+nCCL <- colSums(!is.na(mat_demeter))
+housekeeping_genes_questionmark <- colSums(mat_demeter <= -0.5, na.rm = TRUE) >= nCCL*0.9
+
+table(housekeeping_genes_questionmark[names(housekeeping_genes_questionmark) %in% FDA_targets])
+```
+
+
+It seems like this would be a good filter, but even in the FDA approved drug list, there are some drugs that have pretty insanely high values proportion of effect sizes that are less than -0.5.  
+
+
+## Positive KD Effects
+
+```{r}
+#get list of genes that have a lot of postiive effect scores
+postive_KD_genes <- colSums(mat_demeter >= 0.5, na.rm = TRUE) >= 5
+
+#there are only 761 genes that have 5 KD effects of greater than 0.5, which is only 10% of list
+sum(postive_KD_genes)
+sum(postive_KD_genes)/length(postive_KD_genes)
+
+example_posKD <- sort(colSums(mat_demeter >= 0.5, na.rm = TRUE), decreasing = TRUE)
+
+example_posKD[1:5] #oh woah, TP53 appearance!!! 
+hist(mat_demeter[, "TP53"]) 
+#I guess this makes sense, KD of TP53 would allow for cells that are TP53 WT to go crazy 
+
+
+hist(mat_demeter[, example_posKD[2]]) 
+```
+
+
+## CCL and Variance
+
+```{r}
+
+nCCL <- colSums(!is.na(mat_demeter))
+
+hist(nCCL)
+
+#I can easily filter out any genes with less than 200 CCL, but  I might want to keep all the values and leave additional filtering up to the user. I'll do that and package the data in a Rdata to faciliate easy filtering for the future
+
+
+variances <- apply(mat_demeter, MARGIN = 2, var, na.rm = TRUE)
+hist(variances)
+
+example_low_var <- names(sort(variances)[1])
+hist(mat_demeter[,example_low_var])
+
+#it honestly looks like including at least 5 CCL with a value of less than -0.5 really helped with that. Not much more to filter out because even the example of low variance looks at least decent. 
+
+
+FDA_variances <- apply(mat_demeter[, FDA_targets[FDA_targets %in% colnames(mat_demeter)]], MARGIN = 2, var, na.rm = TRUE)
+hist(FDA_variances)
+
+potential_variances <- apply(mat_demeter[, potential_targets[potential_targets %in% colnames(mat_demeter)]], MARGIN = 2, var, na.rm = TRUE)
+hist(potential_variances)
+
+targetable_variances <- apply(mat_demeter[, druggable_proteins[druggable_proteins %in% colnames(mat_demeter)]], MARGIN = 2, var, na.rm = TRUE)
+hist(targetable_variances)
+
+
+```
+
+Overall, I didn't filter the data all that much. Just made sure some values were below -0.5. That essentially did the work for me where afterwards, the *variances* were pretty good. 
+
+I couldn't remove *housekeeping genes* necessarily because overall the FDA approved drugs and anything I could come up with to define HK genes overlapped with drugs someone might be interested in. 
+
+Also, there weren't that many *values over 0.5*. The values above 0 aren't super interpretable (I don't want the model to interpret them and try to explain that variance), so I might change that when I run the imputations. 
+
+
+## Save the complete data (slightly cleaned by requiring some effect)
+
+```{r}
+save(mat_demeter, FDA_targets, potential_targets, 
+     file = here("Prepped_Data/Perturbation/DEMETER2_DepMap_25Q2_minimal-filtering.Rdata"))
+```
+
+
+#Clean DEMETER2 - RFG
+
+```{r}
+#rm(ls())
+load(file = here("Prepped_Data/Perturbation/DEMETER2_DepMap_25Q2_minimal-filtering.Rdata"))
+druggable_proteins <- c(FDA_targets, potential_targets)
+nCCL <- colSums(!is.na(mat_demeter))
+potential_hk_genes <- colSums(mat_demeter <= -0.5, na.rm = TRUE) >= nCCL*0.9
+
+```
+
+## Clean DEMETER2: User Preferences
+
+My preferences: 
+
+1. Only use druggable targets
+2. Artificially lessen the values above 0
+3. Remove potential HK genes (genes with most of the dependencies below -0.5)
+  Note: Few potential HK genes were removed. MTOR and XPO1 both are realistic cancer targets but cannot be easily separated from the other standard definition of HK genes 
+4. Remove genes that have most of the values above 0
+
+### Filter to druggable targets
+
+```{r}
+druggable_proteins <- c(FDA_targets, potential_targets) 
+table(duplicated(druggable_proteins)) # no overlap, there are 2611 druggable proteins
+
+#what is the overlapa between druggable proteins and the somewhat cleaned Demeter2 
+
+table(druggable_proteins %in% colnames(mat_demeter)) # about half
+
+overlapping_proteins <- druggable_proteins[druggable_proteins %in% colnames(mat_demeter)]
+
+clean_demeter2 <- mat_demeter[, overlapping_proteins]
+
+dim(clean_demeter2) #707 CCL by 1252 druggable proteins
+```
+
+### Shrink values above 0 
+
+With the help of ChatGPT, I'm going to apply a transform only to the positive values
+And limit it so that largest value in the transformed dataset is 0.35
+
+```{r}
+# Define the punitive transformation
+punitive_transform <- function(x, max_val, target_val) {
+  scale_factor <- log1p(max_val) / target_val  # Calculate scaling factor
+  log1p(x) / scale_factor                      # Apply scaled log transformation
+}
+
+# Apply the transformation only to positive values
+max_positive <- max(clean_demeter2, na.rm = TRUE)  # Find the max positive value
+target_value <- 0.35                                # Define the target value for max
+clean_demeter2[!is.na(clean_demeter2) & clean_demeter2 > 0] <- #replace only the positive non-NA values
+  punitive_transform(clean_demeter2[!is.na(clean_demeter2) & clean_demeter2 > 0], max_positive, target_value)
+```
+
+
+Let's see how this transform worked...
+```{r}
+hist(mat_demeter[, "TP53"])
+hist(clean_demeter2[, "TP53"])
+
+hist(mat_demeter[, "MTOR"])
+hist(clean_demeter2[, "MTOR"])
+
+hist(mat_demeter[, "KRAS"])
+hist(clean_demeter2[, "KRAS"])
+
+hist(mat_demeter[, "ERBB2"])
+hist(clean_demeter2[, "ERBB2"])
+```
+
+
+### Remove potential HK genes
+
+I'm not doing this. Unfortunately. 
+
+I rather want to, but XPO1 and MTOR make it hard since I would want to impute for both of those.
+So after this, I'm removing only like 30 genes. 
+
+```{r}
+# Filter out genes (columns) where over 90% of the values are below -0.6
+hist(clean_demeter2[, "MTOR"])
+hist(clean_demeter2[, "XPO1"])
+
+nCCL <- colSums(!is.na(clean_demeter2))
+potential_hk_genes <- colSums(clean_demeter2 <= -0.5, na.rm = TRUE) >= nCCL*0.9
+potential_hk_genes[names(potential_hk_genes) == "XPO1"]
+potential_hk_genes[names(potential_hk_genes) == "MTOR"]
+
+clean_demeter2 <- clean_demeter2[, colnames(clean_demeter2)[!potential_hk_genes]]
+
+dim(clean_demeter2) #707 by 1221, only removed like 30 genes
+```
+
+
+### Remove P53 and genes with mostly postive dependency scores
+This removed like 10 genes
+```{r}
+# Filter out genes (columns) where over half the values are above
+nCCL <- colSums(!is.na(clean_demeter2))
+clean_demeter2 <- clean_demeter2[, colSums(clean_demeter2 > 0, na.rm = TRUE) <= nCCL / 2]
+
+dim(clean_demeter2) #707 by 1099, removed 120 genes
+```
+
+### Remove anything with less than 300 CCLs
+
+```{r}
+nCCL <- colSums(!is.na(clean_demeter2))
+clean_demeter2 <- clean_demeter2[, nCCL > 300]
+
+dim(clean_demeter2) #707 by 1090, removed 9 genes
+```
+
+Still a lot of options. 1090 genes left that are druggable and have good information in the RNAi screens. 
+
+Insane really. Would take forever to run through all these genes. 
+
+### Save the cleaned up version
+```{r}
+save(clean_demeter2, FDA_targets, potential_targets, file = "../Data_Commons/Prepped_Data/DEMETER2_clean_subset_RFG.Rdata")
+```
+
+# Final Look at variance as a way to filter DEMETER2 to get fewer genes
+
+```{r}
+rm(list = setdiff(ls(), c("clean_demeter2", "FDA_targets", "potential_targets")))
+```
+
+The variances are all pretty small, not any real way to remove any values 
+
+```{r}
+ptype_info <- clean_demeter2[, FDA_targets[FDA_targets %in% colnames(clean_demeter2)]]
+
+variances <- apply(ptype_info, MARGIN = 2, var, na.rm = TRUE)
+hist(variances)
+
+hist(ptype_info[, names(sort(variances)[1])])
+
+#yeah, all are pretty small. No real reason to filter out any of them, so I'll just keep all of them. 
+```
+
+But overall the distribution looks mostly fine. Looking at the gene with the least amount of variance, it still looks like it has enough variance to reasonably model that gene... probably
+
