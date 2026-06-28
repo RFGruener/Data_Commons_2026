@@ -18,12 +18,13 @@ The goals of this file are to:
 - distinguish missing AUC values caused by the Simplicity curve-fit threshold
   from records with no fit information;
 - reshape `AUC_all_ccl_CTRPv2_conc` into a cell-line-by-drug matrix; and
-- retain all available AUC values without applying opinionated drug or
-  cell-line filters.
+- apply a conservative joint QC filter for cell-line profiles with both severe
+  AUC censoring and consistently poor retained-curve RSE ranks.
 
-This is a prep script. The missingness analyses below identify candidates for
-later review, but do not remove them. Any filtering based on minimum sample
-size, missingness, or response quality belongs in a `04_Filter` script.
+This is primarily a prep script. It does not apply drug-level or general
+modeling filters. The cell-line filter at the end removes only profiles that
+meet both prespecified severe-noise criteria; broader filtering remains the
+responsibility of a later `04_Filter` script.
 
 ```{r setup, include=FALSE}
 knitr::opts_chunk$set(
@@ -41,10 +42,14 @@ library(tidyverse)
 source_file <- "Source_Data/Simplicity/Reprocessed-Perturbation/CTRPv2_Results_v1.0.tsv"
 auc_column <- "AUC_all_ccl_CTRPv2_conc"
 fit_rse_threshold <- 0.20
+near_cutoff_rse <- 0.15
 
 # Used only to make a rate-based drug ranking interpretable. It does not filter
 # the saved response matrix.
 min_ccls_for_drug_rate_ranking <- 300
+min_retained_curves_for_cell_rank_display <- 20
+cell_line_censored_auc_percent_threshold <- 68.75
+cell_line_retained_rse_percentile_threshold <- 0.80
 ```
 
 # Load and parse the source data
@@ -144,6 +149,26 @@ fit_status_summary
 rse_by_auc_status
 ```
 
+Among curves with retained AUC values, an RSE of 0.15 is used below as a
+descriptive "near-cutoff" marker. It is not an additional filtering rule.
+
+```{r retained-rse-reference}
+retained_rse_reference <- ctrpv2_long %>%
+  dplyr::filter(!auc_missing) %>%
+  dplyr::summarise(
+    Curves = n(),
+    Mean_RSE = mean(RSE),
+    Median_RSE = median(RSE),
+    RSE_75th_Percentile = quantile(RSE, 0.75),
+    RSE_90th_Percentile = quantile(RSE, 0.90),
+    RSE_95th_Percentile = quantile(RSE, 0.95),
+    Percent_RSE_At_Least_0_15 = 100 * mean(RSE >= near_cutoff_rse),
+    Percent_RSE_At_Least_0_18 = 100 * mean(RSE >= 0.18)
+  )
+
+retained_rse_reference
+```
+
 ```{r rse-plot}
 ctrpv2_long %>%
   dplyr::filter(!is.na(RSE), RSE <= 0.40) %>%
@@ -188,6 +213,11 @@ drug_missingness <- ctrpv2_long %>%
       auc_missing & !is.na(RSE) & RSE >= fit_rse_threshold
     ),
     Missing_No_RSE = sum(auc_missing & is.na(RSE)),
+    Mean_RSE_Available = mean(RSE[!auc_missing]),
+    Median_RSE_Available = median(RSE[!auc_missing]),
+    RSE90_Available = quantile(RSE[!auc_missing], 0.90),
+    Percent_Available_RSE_At_Least_0_15 =
+      100 * mean(RSE[!auc_missing] >= near_cutoff_rse),
     .groups = "drop"
   )
 
@@ -207,6 +237,160 @@ drugs_fewest_available_ccls <- drug_missingness %>%
 drugs_highest_missing_count
 drugs_highest_missing_rate_well_screened
 drugs_fewest_available_ccls
+```
+
+## Does high drug missingness extend into the retained curves?
+
+This directly tests whether drugs with many censored curves also tend to have
+relatively high RSE values among the curves that passed the 0.20 cutoff.
+Spearman correlations are used because the relationships need not be linear.
+
+```{r drug-retained-rse-summary}
+drug_missingness_rse_correlations <- drug_missingness %>%
+  dplyr::summarise(
+    Missing_vs_Mean_RSE = cor(
+      Percent_AUC_Missing,
+      Mean_RSE_Available,
+      method = "spearman"
+    ),
+    Missing_vs_Median_RSE = cor(
+      Percent_AUC_Missing,
+      Median_RSE_Available,
+      method = "spearman"
+    ),
+    Missing_vs_RSE90 = cor(
+      Percent_AUC_Missing,
+      RSE90_Available,
+      method = "spearman"
+    ),
+    Missing_vs_Percent_Near_Cutoff = cor(
+      Percent_AUC_Missing,
+      Percent_Available_RSE_At_Least_0_15,
+      method = "spearman"
+    )
+  )
+
+paclitaxel_rse_summary <- ctrpv2_long %>%
+  dplyr::filter(!auc_missing) %>%
+  dplyr::mutate(
+    Curve_Group = if_else(
+      Drug == "Paclitaxel",
+      "Paclitaxel",
+      "All other retained curves"
+    )
+  ) %>%
+  dplyr::group_by(Curve_Group) %>%
+  dplyr::summarise(
+    Curves = n(),
+    Mean_RSE = mean(RSE),
+    Median_RSE = median(RSE),
+    RSE90 = quantile(RSE, 0.90),
+    Percent_RSE_At_Least_0_15 = 100 * mean(RSE >= near_cutoff_rse),
+    Percent_RSE_At_Least_0_18 = 100 * mean(RSE >= 0.18),
+    .groups = "drop"
+  )
+
+paclitaxel_drug_percentile <- drug_missingness %>%
+  dplyr::mutate(
+    Missingness_Percentile = percent_rank(Percent_AUC_Missing),
+    Retained_Median_RSE_Percentile = percent_rank(Median_RSE_Available),
+    Retained_RSE90_Percentile = percent_rank(RSE90_Available)
+  ) %>%
+  dplyr::filter(Drug == "Paclitaxel") %>%
+  dplyr::select(
+    Drug,
+    CCLs_Screened,
+    AUC_Available,
+    AUC_Missing,
+    Percent_AUC_Missing,
+    Median_RSE_Available,
+    RSE90_Available,
+    Missingness_Percentile,
+    Retained_Median_RSE_Percentile,
+    Retained_RSE90_Percentile
+  )
+
+drug_missingness_rse_correlations
+paclitaxel_rse_summary
+paclitaxel_drug_percentile
+```
+
+```{r drug-missingness-vs-retained-rse-plot}
+drug_rse_labels <- drug_missingness %>%
+  dplyr::filter(CCLs_Screened >= min_ccls_for_drug_rate_ranking) %>%
+  dplyr::slice_max(Percent_AUC_Missing, n = 10, with_ties = FALSE)
+
+ggplot(
+  drug_missingness,
+  aes(
+    x = Percent_AUC_Missing,
+    y = Median_RSE_Available,
+    size = AUC_Available
+  )
+) +
+  geom_hline(
+    yintercept = retained_rse_reference$Median_RSE,
+    color = "grey60",
+    linetype = "dashed"
+  ) +
+  geom_point(alpha = 0.55, color = "#2C7BB6") +
+  geom_point(
+    data = dplyr::filter(drug_missingness, Drug == "Paclitaxel"),
+    color = "#D7191C"
+  ) +
+  geom_text(
+    data = drug_rse_labels,
+    aes(label = Drug),
+    size = 2.8,
+    nudge_y = 0.004,
+    check_overlap = TRUE
+  ) +
+  labs(
+    title = "Drug missingness versus RSE among retained curves",
+    subtitle = paste(
+      "The dashed line is the median RSE across all retained CTRPv2 curves;",
+      "Paclitaxel is red"
+    ),
+    x = "Screened AUC values censored (%)",
+    y = "Median RSE among available AUC values",
+    size = "Available AUCs"
+  ) +
+  theme_minimal()
+```
+
+```{r paclitaxel-retained-rse-plot}
+ctrpv2_long %>%
+  dplyr::filter(!auc_missing) %>%
+  dplyr::mutate(
+    Curve_Group = if_else(
+      Drug == "Paclitaxel",
+      "Paclitaxel",
+      "All other retained curves"
+    )
+  ) %>%
+  ggplot(aes(x = RSE, color = Curve_Group, fill = Curve_Group)) +
+  geom_density(alpha = 0.25) +
+  geom_vline(
+    xintercept = c(near_cutoff_rse, fit_rse_threshold),
+    linetype = c("dotted", "dashed"),
+    color = "grey35"
+  ) +
+  scale_color_manual(values = c(
+    "All other retained curves" = "#2C7BB6",
+    "Paclitaxel" = "#D7191C"
+  )) +
+  scale_fill_manual(values = c(
+    "All other retained curves" = "#2C7BB6",
+    "Paclitaxel" = "#D7191C"
+  )) +
+  labs(
+    title = "Paclitaxel retained curves are shifted toward the RSE cutoff",
+    x = "RSE among curves with an available AUC",
+    y = "Density",
+    color = NULL,
+    fill = NULL
+  ) +
+  theme_minimal()
 ```
 
 ## How many drugs retain enough cell lines?
@@ -352,6 +536,11 @@ cell_line_missingness <- ctrpv2_long %>%
       auc_missing & !is.na(RSE) & RSE >= fit_rse_threshold
     ),
     Missing_No_RSE = sum(auc_missing & is.na(RSE)),
+    Mean_RSE_Available = mean(RSE[!auc_missing]),
+    Median_RSE_Available = median(RSE[!auc_missing]),
+    RSE90_Available = quantile(RSE[!auc_missing], 0.90),
+    Percent_Available_RSE_At_Least_0_15 =
+      100 * mean(RSE[!auc_missing] >= near_cutoff_rse),
     .groups = "drop"
   )
 
@@ -371,6 +560,335 @@ cell_lines_highest_missing_count
 cell_lines_highest_missing_rate
 cell_lines_fewest_available_drugs
 ```
+
+## Does high cell-line missingness extend into the retained curves?
+
+These summaries refer to the quality of the CTRPv2 data associated with each
+cell line. They do not imply that the biological cell line itself is invalid.
+
+```{r cell-line-retained-rse-summary}
+cell_line_missingness_rse_correlations <- cell_line_missingness %>%
+  dplyr::summarise(
+    Missing_vs_Mean_RSE = cor(
+      Percent_AUC_Missing,
+      Mean_RSE_Available,
+      method = "spearman"
+    ),
+    Missing_vs_Median_RSE = cor(
+      Percent_AUC_Missing,
+      Median_RSE_Available,
+      method = "spearman"
+    ),
+    Missing_vs_RSE90 = cor(
+      Percent_AUC_Missing,
+      RSE90_Available,
+      method = "spearman"
+    ),
+    Missing_vs_Percent_Near_Cutoff = cor(
+      Percent_AUC_Missing,
+      Percent_Available_RSE_At_Least_0_15,
+      method = "spearman"
+    )
+  )
+
+cell_lines_over_75_percent_missing <- cell_line_missingness %>%
+  dplyr::filter(Percent_AUC_Missing > 75) %>%
+  dplyr::arrange(desc(Percent_AUC_Missing)) %>%
+  dplyr::select(
+    cell_line_name,
+    RRID,
+    Drugs_Screened,
+    AUC_Available,
+    AUC_Missing,
+    Percent_AUC_Missing,
+    Median_RSE_Available,
+    RSE90_Available,
+    Percent_Available_RSE_At_Least_0_15
+  )
+
+cell_line_missingness_rse_correlations
+cell_lines_over_75_percent_missing
+```
+
+```{r cell-line-missingness-vs-retained-rse-plot}
+ggplot(
+  cell_line_missingness,
+  aes(
+    x = Percent_AUC_Missing,
+    y = Median_RSE_Available,
+    size = AUC_Available
+  )
+) +
+  geom_hline(
+    yintercept = retained_rse_reference$Median_RSE,
+    color = "grey60",
+    linetype = "dashed"
+  ) +
+  geom_point(alpha = 0.55, color = "#2C7BB6") +
+  geom_text(
+    data = cell_lines_over_75_percent_missing,
+    aes(label = cell_line_name),
+    size = 2.8,
+    nudge_y = 0.004,
+    check_overlap = TRUE
+  ) +
+  labs(
+    title = "Cell-line missingness versus RSE among retained curves",
+    subtitle = paste(
+      "Labels identify CTRPv2 cell-line profiles with >75% censored AUCs;",
+      "the dashed line is the global retained median"
+    ),
+    x = "Screened AUC values censored (%)",
+    y = "Median RSE among available AUC values",
+    size = "Available AUCs"
+  ) +
+  theme_minimal()
+```
+
+## Rank each cell line within each drug
+
+Raw RSE values can be elevated because a particular drug is difficult to fit
+across many cell lines. To control for this drug effect, rank cell lines by RSE
+separately within every drug. A percentile near 1 means that the cell line had
+one of the highest RSE values for that drug.
+
+Two rankings are retained:
+
+- `All_Curves` includes every curve with an RSE, including curves censored at
+  0.20. This measures the overall quality of the dataset associated with each
+  cell line.
+- `Retained_Curves` reranks only curves with an available AUC. This asks
+  whether the observations that remain in the prepped matrix are still
+  relatively messy compared with other retained cell lines for the same drug.
+
+```{r cell-line-within-drug-rse-ranks}
+all_curve_rse_ranks <- ctrpv2_long %>%
+  dplyr::filter(!is.na(RSE)) %>%
+  dplyr::group_by(Drug) %>%
+  dplyr::mutate(
+    RSE_Percentile_Within_Drug_All_Curves = percent_rank(RSE)
+  ) %>%
+  dplyr::ungroup()
+
+retained_curve_rse_ranks <- ctrpv2_long %>%
+  dplyr::filter(!auc_missing) %>%
+  dplyr::group_by(Drug) %>%
+  dplyr::mutate(
+    RSE_Percentile_Within_Drug_Retained_Curves = percent_rank(RSE)
+  ) %>%
+  dplyr::ungroup()
+
+cell_line_all_curve_rank_summary <- all_curve_rse_ranks %>%
+  dplyr::group_by(cell_line_name, RRID) %>%
+  dplyr::summarise(
+    Curves_With_RSE = n(),
+    Median_RSE_Percentile_All_Curves =
+      median(RSE_Percentile_Within_Drug_All_Curves),
+    RSE_Percentile_25_All_Curves =
+      quantile(RSE_Percentile_Within_Drug_All_Curves, 0.25),
+    RSE_Percentile_75_All_Curves =
+      quantile(RSE_Percentile_Within_Drug_All_Curves, 0.75),
+    Percent_All_Curves_Upper_Quartile =
+      100 * mean(RSE_Percentile_Within_Drug_All_Curves >= 0.75),
+    Percent_All_Curves_Upper_Decile =
+      100 * mean(RSE_Percentile_Within_Drug_All_Curves >= 0.90),
+    .groups = "drop"
+  )
+
+cell_line_retained_curve_rank_summary <- retained_curve_rse_ranks %>%
+  dplyr::group_by(cell_line_name, RRID) %>%
+  dplyr::summarise(
+    Retained_Curves_Ranked = n(),
+    Median_RSE_Percentile_Retained_Curves =
+      median(RSE_Percentile_Within_Drug_Retained_Curves),
+    Percent_Retained_Curves_Upper_Quartile =
+      100 * mean(RSE_Percentile_Within_Drug_Retained_Curves >= 0.75),
+    Percent_Retained_Curves_Upper_Decile =
+      100 * mean(RSE_Percentile_Within_Drug_Retained_Curves >= 0.90),
+    .groups = "drop"
+  )
+
+cell_line_drug_adjusted_rse <- cell_line_missingness %>%
+  dplyr::left_join(
+    cell_line_all_curve_rank_summary,
+    by = c("cell_line_name", "RRID")
+  ) %>%
+  dplyr::left_join(
+    cell_line_retained_curve_rank_summary,
+    by = c("cell_line_name", "RRID")
+  )
+```
+
+```{r cell-line-within-drug-rse-rank-summary}
+cell_line_rank_correlations <- cell_line_drug_adjusted_rse %>%
+  dplyr::summarise(
+    Missing_vs_Median_All_Curve_Rank = cor(
+      Percent_AUC_Missing,
+      Median_RSE_Percentile_All_Curves,
+      method = "spearman"
+    ),
+    Missing_vs_All_Curve_Upper_Quartile_Rate = cor(
+      Percent_AUC_Missing,
+      Percent_All_Curves_Upper_Quartile,
+      method = "spearman"
+    ),
+    Missing_vs_Median_Retained_Curve_Rank = cor(
+      Percent_AUC_Missing,
+      Median_RSE_Percentile_Retained_Curves,
+      method = "spearman"
+    ),
+    Missing_vs_Retained_Upper_Quartile_Rate = cor(
+      Percent_AUC_Missing,
+      Percent_Retained_Curves_Upper_Quartile,
+      method = "spearman"
+    )
+  )
+
+high_missingness_cell_line_ranks <- cell_line_drug_adjusted_rse %>%
+  dplyr::filter(Percent_AUC_Missing > 75) %>%
+  dplyr::arrange(desc(Percent_AUC_Missing)) %>%
+  dplyr::select(
+    cell_line_name,
+    RRID,
+    Drugs_Screened,
+    AUC_Available,
+    Percent_AUC_Missing,
+    Median_RSE_Percentile_All_Curves,
+    Percent_All_Curves_Upper_Quartile,
+    Percent_All_Curves_Upper_Decile,
+    Median_RSE_Percentile_Retained_Curves,
+    Percent_Retained_Curves_Upper_Quartile,
+    Percent_Retained_Curves_Upper_Decile
+  )
+
+cell_lines_highest_retained_upper_quartile_rate <-
+  cell_line_drug_adjusted_rse %>%
+  dplyr::filter(
+    Retained_Curves_Ranked >= min_retained_curves_for_cell_rank_display
+  ) %>%
+  dplyr::arrange(
+    desc(Percent_Retained_Curves_Upper_Quartile),
+    desc(Median_RSE_Percentile_Retained_Curves)
+  ) %>%
+  dplyr::slice_head(n = 25)
+
+cell_line_rank_correlations
+high_missingness_cell_line_ranks
+cell_lines_highest_retained_upper_quartile_rate %>%
+  dplyr::select(
+    cell_line_name,
+    RRID,
+    Retained_Curves_Ranked,
+    Percent_AUC_Missing,
+    Median_RSE_Percentile_Retained_Curves,
+    Percent_Retained_Curves_Upper_Quartile,
+    Percent_Retained_Curves_Upper_Decile
+  )
+```
+
+```{r cell-line-drug-adjusted-rse-plot}
+cell_line_rank_labels <- cell_line_drug_adjusted_rse %>%
+  dplyr::filter(Percent_AUC_Missing > 75)
+
+ggplot(
+  cell_line_drug_adjusted_rse,
+  aes(
+    x = Percent_AUC_Missing,
+    y = Median_RSE_Percentile_Retained_Curves,
+    size = Retained_Curves_Ranked
+  )
+) +
+  geom_hline(
+    yintercept = 0.50,
+    color = "grey60",
+    linetype = "dashed"
+  ) +
+  geom_point(alpha = 0.55, color = "#2C7BB6") +
+  geom_text(
+    data = cell_line_rank_labels,
+    aes(label = cell_line_name),
+    size = 2.8,
+    nudge_y = 0.025,
+    check_overlap = TRUE
+  ) +
+  scale_y_continuous(
+    labels = scales::percent_format(accuracy = 1),
+    limits = c(0, 1)
+  ) +
+  labs(
+    title = "Cell-line missingness versus drug-adjusted retained RSE rank",
+    subtitle = paste(
+      "Each retained curve is ranked against other retained cell lines",
+      "for the same drug"
+    ),
+    x = "Screened AUC values censored (%)",
+    y = "Median within-drug RSE percentile",
+    size = "Retained curves"
+  ) +
+  theme_minimal()
+```
+
+```{r cell-line-upper-quartile-rse-plot}
+cell_lines_highest_retained_upper_quartile_rate %>%
+  dplyr::mutate(
+    cell_line_name = fct_reorder(
+      cell_line_name,
+      Percent_Retained_Curves_Upper_Quartile
+    )
+  ) %>%
+  ggplot(aes(
+    x = cell_line_name,
+    y = Percent_Retained_Curves_Upper_Quartile,
+    fill = Percent_AUC_Missing
+  )) +
+  geom_col() +
+  geom_text(
+    aes(label = paste0(Retained_Curves_Ranked, " curves")),
+    hjust = 1.05,
+    color = "white",
+    size = 3
+  ) +
+  geom_hline(
+    yintercept = 25,
+    color = "grey35",
+    linetype = "dashed"
+  ) +
+  coord_flip() +
+  scale_fill_viridis_c(option = "magma", direction = -1) +
+  labs(
+    title = "Cell lines repeatedly in the upper RSE quartile",
+    subtitle = paste(
+      "Restricted to cell lines with at least",
+      min_retained_curves_for_cell_rank_display,
+      "retained curves; dashed line is the 25% null expectation"
+    ),
+    x = NULL,
+    y = "Retained curves in the drug-specific upper RSE quartile (%)",
+    fill = "AUC missing (%)"
+  ) +
+  theme_minimal()
+```
+
+The association using `All_Curves` is partly expected because Simplicity
+defines AUC missingness using RSE. The `Retained_Curves` ranking is the more
+important diagnostic for the prepped matrix: a high value means that even the
+curves below 0.20 tend to have worse RSE than other retained curves for the
+same drugs. Rankings based on few retained curves are unstable, so the number
+of contributing curves should always be considered alongside the percentile.
+These relative ranks are QC flags for later sensitivity analysis, not automatic
+removal criteria.
+
+## Future cross-dataset quality comparison
+
+In the later `04_Filter` analysis, compare dataset-specific drug and cell-line
+profiles across CTRPv2, GDSC1, GDSC2, and PRISM where identifiers overlap.
+Evaluate both the censored-AUC percentage and the RSE distribution among
+retained curves. A profile that is poor in CTRPv2 but performs normally in an
+independent screen is more consistent with a CTRPv2-specific assay, batch, or
+model-fit problem than with a generally unusable cell line or drug. Because
+different studies may use different passages, culture conditions, dose ranges,
+and assay platforms, cross-dataset agreement should be supporting evidence
+rather than an automatic inclusion or exclusion rule.
 
 ```{r cell-line-coverage-plot}
 cell_line_labels <- bind_rows(
@@ -510,10 +1028,11 @@ unmapped_cell_lines
 # Create the cell-line-by-drug AUC matrix
 
 Rows are cell lines and columns are drugs. Missing curve fits remain `NA`.
-No minimum-coverage or missingness filter is applied here. In the completed
-rectangular matrix, `NA` includes both screened pairs whose curve fit was
-rejected and cell-line/drug combinations that were not screened. The summary
-keeps those two sources of matrix missingness separate.
+The unfiltered matrix is created first so the effect of the subsequent
+cell-line QC filter remains auditable. In the completed rectangular matrix,
+`NA` includes both screened pairs whose curve fit was rejected and
+cell-line/drug combinations that were not screened. The summary keeps those
+two sources of matrix missingness separate.
 
 ```{r create-auc-matrix}
 duplicate_matrix_coordinates <- ctrpv2_prepped %>%
@@ -545,6 +1064,79 @@ tibble(
 )
 ```
 
+# Conservative cell-line noise filter
+
+Exclude a cell-line profile only when both of the following conditions hold:
+
+1. More than 68.75% of its screened AUC values were censored.
+2. Its median RSE percentile among retained curves, ranked within each drug, is
+   greater than 80%.
+
+The first condition requires severe data loss. The second requires that even
+the curves retained below Simplicity's 0.20 cutoff tend to fit worse than other
+retained cell lines screened against the same drugs. The conjunction avoids
+removing a profile based only on sparse screening or a small number of failed
+curves.
+
+```{r conservative-cell-line-noise-filter}
+cell_lines_excluded_for_noise <- cell_line_drug_adjusted_rse %>%
+  dplyr::filter(
+    Percent_AUC_Missing > cell_line_censored_auc_percent_threshold,
+    Median_RSE_Percentile_Retained_Curves >
+      cell_line_retained_rse_percentile_threshold
+  ) %>%
+  dplyr::arrange(
+    desc(Percent_AUC_Missing),
+    desc(Median_RSE_Percentile_Retained_Curves)
+  )
+
+excluded_matrix_rows <- ctrpv2_prepped %>%
+  dplyr::distinct(cell_line_name, RRID, Matrix_Row_ID) %>%
+  dplyr::semi_join(
+    cell_lines_excluded_for_noise,
+    by = c("cell_line_name", "RRID")
+  )
+
+ctrpv2_auc_matrix_unfiltered <- ctrpv2_auc_matrix
+
+ctrpv2_auc_matrix <- ctrpv2_auc_matrix_unfiltered[
+  !rownames(ctrpv2_auc_matrix_unfiltered) %in%
+    excluded_matrix_rows$Matrix_Row_ID,
+  ,
+  drop = FALSE
+]
+
+cell_line_noise_filter_summary <- tibble(
+  Censored_AUC_Percent_Threshold =
+    cell_line_censored_auc_percent_threshold,
+  Retained_Median_RSE_Percentile_Threshold =
+    cell_line_retained_rse_percentile_threshold,
+  Cell_Lines_Before = nrow(ctrpv2_auc_matrix_unfiltered),
+  Cell_Lines_Excluded = nrow(excluded_matrix_rows),
+  Cell_Lines_After = nrow(ctrpv2_auc_matrix),
+  Available_AUCs_Excluded =
+    sum(!is.na(ctrpv2_auc_matrix_unfiltered)) -
+    sum(!is.na(ctrpv2_auc_matrix)),
+  Available_AUCs_After = sum(!is.na(ctrpv2_auc_matrix))
+)
+
+cell_line_noise_filter_summary
+
+cell_lines_excluded_for_noise %>%
+  dplyr::select(
+    cell_line_name,
+    RRID,
+    Drugs_Screened,
+    AUC_Available,
+    AUC_Missing,
+    Percent_AUC_Missing,
+    Median_RSE_Available,
+    Median_RSE_Percentile_Retained_Curves,
+    Percent_Retained_Curves_Upper_Quartile,
+    Percent_Retained_Curves_Upper_Decile
+  )
+```
+
 # Save the prepped matrix
 
 ```{r save}
@@ -552,7 +1144,14 @@ attr(ctrpv2_auc_matrix, "source_file") <- source_file
 attr(ctrpv2_auc_matrix, "response_measure") <- auc_column
 attr(ctrpv2_auc_matrix, "row_identifier") <- "CCL_ID with documented fallback for unmapped source cell lines"
 attr(ctrpv2_auc_matrix, "column_identifier") <- "Simplicity drug name"
-attr(ctrpv2_auc_matrix, "filtering") <- "No drug or cell-line missingness filters applied"
+attr(ctrpv2_auc_matrix, "filtering") <- paste(
+  "Excluded cell-line profiles with Percent_AUC_Missing >",
+  cell_line_censored_auc_percent_threshold,
+  "and Median_RSE_Percentile_Retained_Curves >",
+  cell_line_retained_rse_percentile_threshold
+)
+attr(ctrpv2_auc_matrix, "excluded_cell_lines") <-
+  excluded_matrix_rows$Matrix_Row_ID
 
 write_rds(
   ctrpv2_auc_matrix,
@@ -562,5 +1161,13 @@ write_rds(
 write.csv(
   ctrpv2_auc_matrix,
   here("Prepped_Data/Perturbation/CTRPv2-AUC_from-Simplicity_v1.0_prepped.csv")
+)
+
+write_csv(
+  cell_lines_excluded_for_noise,
+  here(
+    "Prepped_Data/Meta/Perturbation_meta/",
+    "CTRPv2-AUC_from-Simplicity_v1.0_prep-cell-line-noise-exclusions.csv"
+  )
 )
 ```
