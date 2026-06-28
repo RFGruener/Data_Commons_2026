@@ -80,6 +80,12 @@ hist(colSums(expression_mat == 0))
 ```
 
 ```{r}
+table(colSums(expression_mat == 0) > 700)
+```
+
+
+
+```{r}
 zero_in_80pct_genes <- colSums(expression_mat == 0) >= nrow(expression_mat) * 0.80
 table(zero_in_80pct_genes)
 table(cancer_genes %in% only_gene_names(which(zero_in_80pct_genes)))
