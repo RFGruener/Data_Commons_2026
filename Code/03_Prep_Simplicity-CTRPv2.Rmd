@@ -1,99 +1,566 @@
 ---
-title: "Prep CTRPv2 Drug Response Data"
+title: "Prep Simplicity CTRPv2 Drug Response Data"
 author:
   - "Robert Gruener"
 date: "date_created: 09/01/2025 <br> date_edited: `r format(Sys.time(), '%d %B, %Y')`"
+editor_options:
+  markdown:
+    wrap: 72
 ---
 
-# Objectives:
+# Objectives
 
-The goal of this file is to: 
+The goals of this file are to:
 
-* Harmonize DepMap RNA-Seq Files
+- parse the Simplicity CTRPv2 cell-line and drug identifiers;
+- describe missing AUC values by drug and by cell line using both absolute
+  counts and percentages;
+- distinguish missing AUC values caused by the Simplicity curve-fit threshold
+  from records with no fit information;
+- reshape `AUC_all_ccl_CTRPv2_conc` into a cell-line-by-drug matrix; and
+- retain all available AUC values without applying opinionated drug or
+  cell-line filters.
 
-```{r, include=FALSE}
-knitr::opts_chunk$set(message = FALSE, warning = FALSE)
+This is a prep script. The missingness analyses below identify candidates for
+later review, but do not remove them. Any filtering based on minimum sample
+size, missingness, or response quality belongs in a `04_Filter` script.
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  message = FALSE,
+  warning = FALSE,
+  cache = FALSE,
+  fig.width = 9,
+  fig.height = 6
+)
 knitr::opts_knit$set(root.dir = here::here())
-knitr::opts_chunk$set(warning = FALSE, message = FALSE, cache = T)
+
 library(here)
 library(tidyverse)
-library(readxl)
 
-# Read in CCL meta data
-meta_CCL <- read_rds(file = here("./Prepped_Data/Meta/CCL_meta/CCLmeta_2025_prepped_RFG.rds"))
+source_file <- "Source_Data/Simplicity/Reprocessed-Perturbation/CTRPv2_Results_v1.0.tsv"
+auc_column <- "AUC_all_ccl_CTRPv2_conc"
+fit_rse_threshold <- 0.20
+
+# Used only to make a rate-based drug ranking interpretable. It does not filter
+# the saved response matrix.
+min_ccls_for_drug_rate_ranking <- 300
 ```
 
+# Load and parse the source data
 
-```{r}
-CTRP_simplicity <- read_tsv(here("Source_Data/Simplicity/Reprocessed-Perturbation/CTRPv2_Results_v1.0.tsv"))
+`Key` generally has the form
+`Cell line (RRID:CVCL_####):|:Drug`. The RRID pattern includes both numeric and
+alphanumeric Cellosaurus accessions. Some drug names contain colons, so the
+literal `:|:` delimiter is used rather than splitting on every colon.
+
+```{r load-and-parse}
+ctrpv2_source <- read_tsv(here(source_file), na = c("NA", "NaN"))
+
+ctrpv2_long <- ctrpv2_source %>%
+  separate_wider_delim(
+    Key,
+    delim = ":|:",
+    names = c("cell_line_key", "Drug"),
+    too_few = "align_start"
+  ) %>%
+  dplyr::mutate(
+    cell_line_name = str_trim(str_remove(cell_line_key, "\\s*\\(RRID:.*$")),
+    RRID = str_extract(cell_line_key, "CVCL_[[:alnum:]]+"),
+    auc_missing = is.na(.data[[auc_column]]),
+    fit_status = case_when(
+      !auc_missing ~ "AUC available",
+      is.na(RSE) ~ "No curve fit / RSE unavailable",
+      RSE >= fit_rse_threshold ~ "Curve excluded: RSE >= 0.20",
+      TRUE ~ "AUC missing for another reason"
+    )
+  ) %>%
+  dplyr::select(cell_line_name, RRID, Drug, everything(), -cell_line_key)
 ```
 
+## Identifier checks
 
-```{r}
-prep_simplicity <-  CTRP_simplicity %>%
-  mutate(
-    cell_line = str_extract(Key, "^[^\\(]+") %>% str_trim(),
-    RRID = str_extract(Key, "CVCL_[0-9]+"),
-    Drug = str_extract(Key, "(?<=:\\|:).*")
-  ) 
+There should be no duplicate cell-line/drug combinations. Cell lines lacking
+an RRID are retained and reported rather than silently discarded.
 
-table(is.na(prep_simplicity$AUC_all_ccl_CTRPv2_conc))
+```{r identifier-checks}
+duplicate_cell_drug_pairs <- ctrpv2_long %>%
+  dplyr::count(cell_line_name, Drug, name = "n_records") %>%
+  dplyr::filter(n_records > 1)
 
+cell_lines_without_rrid <- ctrpv2_long %>%
+  dplyr::filter(is.na(RRID)) %>%
+  dplyr::distinct(cell_line_name) %>%
+  dplyr::arrange(cell_line_name)
+
+if (nrow(duplicate_cell_drug_pairs) > 0) {
+  warning("Duplicate cell-line/drug pairs detected in the CTRPv2 source data.")
+}
+
+tibble(
+  Source_Rows = nrow(ctrpv2_long),
+  Cell_Lines = n_distinct(ctrpv2_long$cell_line_name),
+  Drugs = n_distinct(ctrpv2_long$Drug),
+  Duplicate_Cell_Drug_Pairs = nrow(duplicate_cell_drug_pairs),
+  Cell_Lines_Without_RRID = nrow(cell_lines_without_rrid)
+)
+
+cell_lines_without_rrid
 ```
 
-There are a lot of values where the AUC is listed as NA
+# Overall AUC missingness
 
-```{r}
-table(is.na(prep_simplicity$RSE[is.na(prep_simplicity$AUC_all_ccl_CTRPv2_conc)] )) 
+Simplicity appears to retain fitted AUC values only when the curve residual
+standard error is below 0.20. This section checks that relationship rather than
+assuming it.
 
-quantile(prep_simplicity$RSE[is.na(prep_simplicity$AUC_all_ccl_CTRPv2_conc)], probs = seq(0 , 1, 0.1), na.rm = TRUE) 
-quantile(prep_simplicity$RSE[!is.na(prep_simplicity$AUC_all_ccl_CTRPv2_conc)], probs = seq(0 , 1, 0.1), na.rm = TRUE) 
+```{r overall-missingness}
+overall_auc_missingness <- ctrpv2_long %>%
+  dplyr::summarise(
+    Records = n(),
+    AUC_Available = sum(!auc_missing),
+    AUC_Missing = sum(auc_missing),
+    Percent_AUC_Missing = 100 * mean(auc_missing)
+  )
 
+fit_status_summary <- ctrpv2_long %>%
+  dplyr::count(fit_status, name = "Records") %>%
+  dplyr::mutate(Percent = 100 * Records / sum(Records)) %>%
+  dplyr::arrange(desc(Records))
+
+rse_by_auc_status <- ctrpv2_long %>%
+  dplyr::group_by(AUC_Status = if_else(auc_missing, "AUC missing", "AUC available")) %>%
+  dplyr::summarise(
+    Records = n(),
+    Records_With_RSE = sum(!is.na(RSE)),
+    Minimum_RSE = min(RSE, na.rm = TRUE),
+    Median_RSE = median(RSE, na.rm = TRUE),
+    Maximum_RSE = max(RSE, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+overall_auc_missingness
+fit_status_summary
+rse_by_auc_status
 ```
 
-Very clearly, if AUC value is missing (NA), it is because the RSE is above 0.2. Not sure if that was something Alex did on purpose or not. Anyway, it is messy data there and there is nothing I can do about it (to try to fill in the value)
-
-### NA - Drugs
-Are any drugs over-represented in the NA values? 
-
-```{r}
-bad_drugs <- prep_simplicity %>% filter(is.na(AUC_all_ccl_CTRPv2_conc))
-length(unique(bad_drugs$Drug)) #All drugs are represented
-hist(table(bad_drugs$Drug)) #But some are definitely more represented than others
-
-#what about proportions 
-
-count_bad_drugs <- bad_drugs %>% count(Drug, name = "Bad")
-count_all_data <- prep_simplicity %>% count(Drug, name = "Total")
-
-percent_bad <- full_join(count_all_data, count_bad_drugs) %>% 
-  mutate(percentage_bad = Bad/Total)
-
-hist(percent_bad$percentage_bad)
-percent_bad %>% arrange(desc(percentage_bad)) %>% slice_head(n = 30) #not great to see paclitaxel honestly...
-
+```{r rse-plot}
+ctrpv2_long %>%
+  dplyr::filter(!is.na(RSE), RSE <= 0.40) %>%
+  ggplot(aes(x = RSE, fill = fit_status)) +
+  geom_histogram(binwidth = 0.005, boundary = 0, position = "identity") +
+  geom_vline(
+    xintercept = fit_rse_threshold,
+    linetype = "dashed",
+    linewidth = 0.8
+  ) +
+  scale_fill_manual(values = c(
+    "AUC available" = "#2C7BB6",
+    "Curve excluded: RSE >= 0.20" = "#D7191C"
+  )) +
+  labs(
+    title = "The Simplicity RSE threshold separates available and missing AUCs",
+    subtitle = "The plot is limited to RSE <= 0.40 so the threshold is visible",
+    x = "Residual standard error (RSE)",
+    y = "Cell-line/drug records",
+    fill = NULL
+  ) +
+  theme_minimal()
 ```
 
-### Cell Lines
-Are any cell lines over-represented in the NA values? 
+# Missingness by drug
 
-```{r}
-bad_cells <- prep_simplicity %>% filter(is.na(AUC_all_ccl_CTRPv2_conc))
+For modeling, `AUC_Available` is the number of usable cell-line observations
+for each drug. `Percent_AUC_Missing` measures curve-fit attrition, while
+`AUC_Missing` shows its absolute impact. Both are needed: a high percentage
+based on a small screen and a moderate percentage based on hundreds of cell
+lines have different consequences.
 
-length(unique(bad_drugs$RRID)) 
-length(unique(prep_simplicity$RRID)) #All cell lines are represented
-hist(table(bad_cells$RRID)) #But some are definitely more represented than others
+```{r drug-missingness-summary}
+drug_missingness <- ctrpv2_long %>%
+  dplyr::group_by(Drug) %>%
+  dplyr::summarise(
+    CCLs_Screened = n(),
+    AUC_Available = sum(!auc_missing),
+    AUC_Missing = sum(auc_missing),
+    Percent_AUC_Missing = 100 * mean(auc_missing),
+    Missing_High_RSE = sum(
+      auc_missing & !is.na(RSE) & RSE >= fit_rse_threshold
+    ),
+    Missing_No_RSE = sum(auc_missing & is.na(RSE)),
+    .groups = "drop"
+  )
 
-#what about proportions 
+drugs_highest_missing_count <- drug_missingness %>%
+  dplyr::arrange(desc(AUC_Missing), desc(Percent_AUC_Missing)) %>%
+  dplyr::slice_head(n = 25)
 
-count_bad_cell_line <- bad_cells %>% count(RRID, name = "Bad")
-count_all_cell_line <- prep_simplicity %>% count(RRID, name = "Total")
+drugs_highest_missing_rate_well_screened <- drug_missingness %>%
+  dplyr::filter(CCLs_Screened >= min_ccls_for_drug_rate_ranking) %>%
+  dplyr::arrange(desc(Percent_AUC_Missing), desc(AUC_Missing)) %>%
+  dplyr::slice_head(n = 25)
 
-cell_percent_bad <- full_join(count_all_cell_line, count_bad_cell_line) %>% 
-  mutate(percentage_bad = Bad/Total)
+drugs_fewest_available_ccls <- drug_missingness %>%
+  dplyr::arrange(AUC_Available, desc(Percent_AUC_Missing)) %>%
+  dplyr::slice_head(n = 25)
 
-hist(cell_percent_bad$percentage_bad)
-cell_percent_bad %>% arrange(desc(percentage_bad)) %>% slice_head(n = 30) 
+drugs_highest_missing_count
+drugs_highest_missing_rate_well_screened
+drugs_fewest_available_ccls
 ```
 
+## How many drugs retain enough cell lines?
 
+The thresholds below are descriptive sensitivity checks, not inclusion rules.
+They make it possible to choose a defensible minimum sample size later in the
+`04_Filter` analysis.
+
+```{r drug-usable-sample-thresholds}
+usable_ccl_thresholds <- c(50, 100, 200, 300, 500)
+
+drug_usable_sample_threshold_summary <- tibble(
+  Minimum_Usable_CCLs = usable_ccl_thresholds,
+  Drugs_Meeting_Threshold = map_int(
+    usable_ccl_thresholds,
+    ~sum(drug_missingness$AUC_Available >= .x)
+  ),
+  Percent_Of_Drugs = 100 * Drugs_Meeting_Threshold / nrow(drug_missingness)
+)
+
+drug_usable_sample_threshold_summary
+```
+
+```{r drug-coverage-plot}
+drug_labels <- bind_rows(
+  drug_missingness %>%
+    dplyr::slice_max(AUC_Missing, n = 8, with_ties = FALSE),
+  drug_missingness %>%
+    dplyr::filter(CCLs_Screened >= min_ccls_for_drug_rate_ranking) %>%
+    dplyr::slice_max(Percent_AUC_Missing, n = 8, with_ties = FALSE)
+) %>%
+  dplyr::distinct(Drug, .keep_all = TRUE)
+
+ggplot(
+  drug_missingness,
+  aes(
+    x = CCLs_Screened,
+    y = AUC_Available,
+    color = Percent_AUC_Missing
+  )
+) +
+  geom_abline(
+    slope = 1,
+    intercept = 0,
+    color = "grey60",
+    linetype = "dashed"
+  ) +
+  geom_hline(
+    yintercept = c(100, 300),
+    color = "grey75",
+    linetype = "dotted"
+  ) +
+  geom_point(alpha = 0.75, size = 2) +
+  geom_text(
+    data = drug_labels,
+    aes(label = Drug),
+    color = "black",
+    size = 2.8,
+    nudge_y = -12,
+    check_overlap = TRUE
+  ) +
+  scale_color_viridis_c(option = "magma", direction = -1) +
+  labs(
+    title = "Usable CTRPv2 AUC sample size by drug",
+    subtitle = paste(
+      "The diagonal represents no missing AUCs;",
+      "horizontal guides mark 100 and 300 usable CCLs"
+    ),
+    x = "Cell lines screened",
+    y = "Cell lines with an available AUC",
+    color = "AUC missing (%)"
+  ) +
+  theme_minimal()
+```
+
+```{r drug-missing-count-plot}
+drugs_highest_missing_count %>%
+  dplyr::mutate(Drug = fct_reorder(Drug, AUC_Missing)) %>%
+  ggplot(aes(x = Drug, y = AUC_Missing, fill = Percent_AUC_Missing)) +
+  geom_col() +
+  geom_text(
+    aes(label = paste0(AUC_Available, " usable")),
+    hjust = 1.05,
+    color = "white",
+    size = 3
+  ) +
+  coord_flip() +
+  scale_fill_viridis_c(option = "magma", direction = -1) +
+  labs(
+    title = "Drugs with the largest absolute number of missing AUCs",
+    x = NULL,
+    y = "Missing AUC values",
+    fill = "AUC missing (%)"
+  ) +
+  theme_minimal()
+```
+
+```{r drug-missing-rate-plot}
+drugs_highest_missing_rate_well_screened %>%
+  dplyr::mutate(Drug = fct_reorder(Drug, Percent_AUC_Missing)) %>%
+  ggplot(aes(
+    x = Drug,
+    y = Percent_AUC_Missing,
+    fill = AUC_Missing
+  )) +
+  geom_col() +
+  geom_text(
+    aes(label = paste0(AUC_Missing, "/", CCLs_Screened)),
+    hjust = 1.05,
+    color = "white",
+    size = 3
+  ) +
+  coord_flip() +
+  scale_fill_viridis_c(option = "plasma", direction = -1) +
+  labs(
+    title = paste(
+      "Highest missing-AUC rates among drugs screened in at least",
+      min_ccls_for_drug_rate_ranking,
+      "cell lines"
+    ),
+    x = NULL,
+    y = "AUC values missing (%)",
+    fill = "Missing AUCs"
+  ) +
+  theme_minimal()
+```
+
+# Missingness by cell line
+
+The same summaries are calculated for cell lines. A high missing percentage
+can indicate a generally poor-fitting cell line, while the available count
+shows how many drug responses remain usable.
+
+```{r cell-line-missingness-summary}
+cell_line_missingness <- ctrpv2_long %>%
+  dplyr::group_by(cell_line_name, RRID) %>%
+  dplyr::summarise(
+    Drugs_Screened = n(),
+    AUC_Available = sum(!auc_missing),
+    AUC_Missing = sum(auc_missing),
+    Percent_AUC_Missing = 100 * mean(auc_missing),
+    Missing_High_RSE = sum(
+      auc_missing & !is.na(RSE) & RSE >= fit_rse_threshold
+    ),
+    Missing_No_RSE = sum(auc_missing & is.na(RSE)),
+    .groups = "drop"
+  )
+
+cell_lines_highest_missing_count <- cell_line_missingness %>%
+  dplyr::arrange(desc(AUC_Missing), desc(Percent_AUC_Missing)) %>%
+  dplyr::slice_head(n = 25)
+
+cell_lines_highest_missing_rate <- cell_line_missingness %>%
+  dplyr::arrange(desc(Percent_AUC_Missing), desc(AUC_Missing)) %>%
+  dplyr::slice_head(n = 25)
+
+cell_lines_fewest_available_drugs <- cell_line_missingness %>%
+  dplyr::arrange(AUC_Available, desc(Percent_AUC_Missing)) %>%
+  dplyr::slice_head(n = 25)
+
+cell_lines_highest_missing_count
+cell_lines_highest_missing_rate
+cell_lines_fewest_available_drugs
+```
+
+```{r cell-line-coverage-plot}
+cell_line_labels <- bind_rows(
+  cell_line_missingness %>%
+    dplyr::slice_max(AUC_Missing, n = 8, with_ties = FALSE),
+  cell_line_missingness %>%
+    dplyr::slice_max(Percent_AUC_Missing, n = 8, with_ties = FALSE)
+) %>%
+  dplyr::distinct(cell_line_name, .keep_all = TRUE)
+
+ggplot(
+  cell_line_missingness,
+  aes(
+    x = Drugs_Screened,
+    y = AUC_Available,
+    color = Percent_AUC_Missing
+  )
+) +
+  geom_abline(
+    slope = 1,
+    intercept = 0,
+    color = "grey60",
+    linetype = "dashed"
+  ) +
+  geom_point(alpha = 0.75, size = 2) +
+  geom_text(
+    data = cell_line_labels,
+    aes(label = cell_line_name),
+    color = "black",
+    size = 2.8,
+    nudge_y = -8,
+    check_overlap = TRUE
+  ) +
+  scale_color_viridis_c(option = "magma", direction = -1) +
+  labs(
+    title = "Usable CTRPv2 AUC coverage by cell line",
+    subtitle = "The diagonal represents no missing AUCs",
+    x = "Drugs screened",
+    y = "Drugs with an available AUC",
+    color = "AUC missing (%)"
+  ) +
+  theme_minimal()
+```
+
+```{r cell-line-missing-count-plot}
+cell_lines_highest_missing_count %>%
+  dplyr::mutate(cell_line_name = fct_reorder(cell_line_name, AUC_Missing)) %>%
+  ggplot(aes(
+    x = cell_line_name,
+    y = AUC_Missing,
+    fill = Percent_AUC_Missing
+  )) +
+  geom_col() +
+  geom_text(
+    aes(label = paste0(AUC_Available, " usable")),
+    hjust = 1.05,
+    color = "white",
+    size = 3
+  ) +
+  coord_flip() +
+  scale_fill_viridis_c(option = "magma", direction = -1) +
+  labs(
+    title = "Cell lines with the largest absolute number of missing AUCs",
+    x = NULL,
+    y = "Missing AUC values",
+    fill = "AUC missing (%)"
+  ) +
+  theme_minimal()
+```
+
+```{r missing-rate-distributions}
+missingness_distributions <- bind_rows(
+  drug_missingness %>%
+    dplyr::transmute(
+      Entity_Type = "Drug",
+      Percent_AUC_Missing,
+      Observations_Screened = CCLs_Screened
+    ),
+  cell_line_missingness %>%
+    dplyr::transmute(
+      Entity_Type = "Cell line",
+      Percent_AUC_Missing,
+      Observations_Screened = Drugs_Screened
+    )
+)
+
+ggplot(missingness_distributions, aes(x = Percent_AUC_Missing)) +
+  geom_histogram(binwidth = 2.5, boundary = 0, fill = "#2C7BB6") +
+  facet_wrap(~Entity_Type, scales = "free_y") +
+  labs(
+    title = "Distribution of missing-AUC percentages",
+    x = "AUC values missing (%)",
+    y = "Number of entities"
+  ) +
+  theme_minimal()
+```
+
+# Map cell-line identifiers
+
+Use the repository-standard `CCL_ID` when a metadata match is available.
+Unmapped source identifiers remain inspectable. To avoid dropping valid
+response data during minimal prep, the matrix uses an explicit fallback row ID
+for unmapped records.
+
+```{r map-cell-line-identifiers}
+meta_ccl <- read_rds(
+  here("Prepped_Data/Meta/CCL_meta/CCLmeta_2025_prepped_RFG.rds")
+)
+
+rrid_to_ccl_id <- meta_ccl %>%
+  dplyr::select(CCL_ID, RRID) %>%
+  dplyr::filter(!is.na(RRID)) %>%
+  dplyr::distinct()
+
+unmapped_cell_lines <- ctrpv2_long %>%
+  dplyr::distinct(cell_line_name, RRID) %>%
+  dplyr::anti_join(rrid_to_ccl_id, by = "RRID") %>%
+  dplyr::arrange(cell_line_name)
+
+ctrpv2_prepped <- ctrpv2_long %>%
+  dplyr::left_join(rrid_to_ccl_id, by = "RRID") %>%
+  dplyr::mutate(
+    Matrix_Row_ID = case_when(
+      !is.na(CCL_ID) ~ CCL_ID,
+      !is.na(RRID) ~ paste0(
+        str_remove_all(cell_line_name, "[^[:alnum:]]"),
+        "_",
+        str_remove_all(RRID, "_")
+      ),
+      TRUE ~ str_remove_all(cell_line_name, "[^[:alnum:]]")
+    )
+  )
+
+unmapped_cell_lines
+```
+
+# Create the cell-line-by-drug AUC matrix
+
+Rows are cell lines and columns are drugs. Missing curve fits remain `NA`.
+No minimum-coverage or missingness filter is applied here. In the completed
+rectangular matrix, `NA` includes both screened pairs whose curve fit was
+rejected and cell-line/drug combinations that were not screened. The summary
+keeps those two sources of matrix missingness separate.
+
+```{r create-auc-matrix}
+duplicate_matrix_coordinates <- ctrpv2_prepped %>%
+  dplyr::count(Matrix_Row_ID, Drug, name = "n_records") %>%
+  dplyr::filter(n_records > 1)
+
+if (nrow(duplicate_matrix_coordinates) > 0) {
+  stop(
+    "Duplicate cell-line/drug coordinates detected; aggregation must be ",
+    "resolved before creating the AUC matrix."
+  )
+}
+
+ctrpv2_auc_matrix <- ctrpv2_prepped %>%
+  dplyr::select(Matrix_Row_ID, Drug, all_of(auc_column)) %>%
+  pivot_wider(names_from = Drug, values_from = all_of(auc_column)) %>%
+  column_to_rownames("Matrix_Row_ID") %>%
+  as.matrix()
+
+tibble(
+  Matrix_Cell_Lines = nrow(ctrpv2_auc_matrix),
+  Matrix_Drugs = ncol(ctrpv2_auc_matrix),
+  Available_AUCs = sum(!is.na(ctrpv2_auc_matrix)),
+  Screened_Pairs_With_Missing_AUC = sum(ctrpv2_long$auc_missing),
+  Unscreened_Cell_Drug_Pairs = length(ctrpv2_auc_matrix) -
+    nrow(ctrpv2_long),
+  Total_Matrix_NAs = sum(is.na(ctrpv2_auc_matrix)),
+  Matrix_Completeness_Percent = 100 * mean(!is.na(ctrpv2_auc_matrix))
+)
+```
+
+# Save the prepped matrix
+
+```{r save}
+attr(ctrpv2_auc_matrix, "source_file") <- source_file
+attr(ctrpv2_auc_matrix, "response_measure") <- auc_column
+attr(ctrpv2_auc_matrix, "row_identifier") <- "CCL_ID with documented fallback for unmapped source cell lines"
+attr(ctrpv2_auc_matrix, "column_identifier") <- "Simplicity drug name"
+attr(ctrpv2_auc_matrix, "filtering") <- "No drug or cell-line missingness filters applied"
+
+write_rds(
+  ctrpv2_auc_matrix,
+  here("Prepped_Data/Perturbation/CTRPv2-AUC_from-Simplicity_v1.0_prepped.rds")
+)
+
+write.csv(
+  ctrpv2_auc_matrix,
+  here("Prepped_Data/Perturbation/CTRPv2-AUC_from-Simplicity_v1.0_prepped.csv")
+)
+```

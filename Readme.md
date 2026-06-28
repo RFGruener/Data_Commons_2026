@@ -277,16 +277,28 @@ metadata on cell lines (like breast cancer subtypes)
 
 #### [HPA - Protein Classes Metadata](https://www.proteinatlas.org/search/protein_class:Potential+drug+targets)
 
-protein_class_potential.tsv
+- `Human_Protein_Atlas/protein_class_Potential.tsv`
+- `Human_Protein_Atlas/protein_class_FDA.tsv`
+- `Human_Protein_Atlas/protein_class_Cancer-related.tsv`
 
-protein_class_FDA.tsv
+The Human Protein Atlas (HPA) protein-class files provide gene
+annotations for potential drug targets, targets of FDA-approved drugs,
+and cancer-related proteins. These categories are used as supporting
+gene-level metadata for drug-response modeling and protected gene
+lists; they are annotations rather than automatic expression-filtering
+rules.
 
-protein_class_Cancer-related.tsv
+#### CellMarker 2.0
 
-The human protein atlas has a list of proteins that are the targets of
-FDA approved drugs and also has a list of "potentially druggable"
-proteins. They also have a list of Cancer related proteins that I
-thought I would include because why not.
+- `Cell_marker_Human.xlsx`
+
+CellMarker 2.0 provides literature-curated human cell-marker records
+with gene symbols, tissue and cell labels, Cell Ontology identifiers,
+experimental source information, and publication metadata. For this
+project, only records labeled `Normal` in `cancer_type` and `Normal
+cell` in `cell_type` are candidates for composition or lineage
+annotation. Cancer-context records and ambiguous marker or cell labels
+require additional review before gene-level flags are created.
 
 # Prepped Data
 
