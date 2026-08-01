@@ -1,0 +1,1041 @@
+---
+title: "Filter Simplicity CTRPv2 Drug Response Data - RFG"
+author:
+  - "Robert Gruener"
+date: "date_created: 06/28/2026 <br> date_edited: `r format(Sys.time(), '%d %B, %Y')`"
+editor_options:
+  markdown:
+    wrap: 72
+---
+
+# Objectives
+
+The goals of this file are to filter the prepped Simplicity CTRPv2 AUC
+matrix for drug-response modeling using four independently reported buckets:
+
+1. insufficient usable cell-line coverage;
+2. fixed-ratio drug combinations;
+3. consistently noisy dose-response curves; and
+4. insufficient evidence of a strong response within the tested dose range.
+
+Each bucket is calculated independently before any drug is removed. This
+preserves every applicable exclusion reason and makes threshold changes
+auditable. A complementary six-level concern profile supports future lax,
+strict, and lowest-concern drug selections without changing the hard filter
+audit. The filtered output is user-specific and therefore uses the
+`filtered_RFG` suffix.
+
+The response-signal filter uses IC50 as evidence that relative viability
+reached 50% within the tested concentration range. It should not be
+interpreted as direct evidence of cell death because the underlying
+CellTiter-Glo endpoint cannot distinguish cytostasis from killing.
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  message = FALSE,
+  warning = FALSE,
+  cache = FALSE,
+  fig.width = 9,
+  fig.height = 6
+)
+knitr::opts_knit$set(root.dir = here::here())
+
+library(here)
+library(tidyverse)
+
+source_file <-
+  "Source_Data/Simplicity/Reprocessed-Perturbation/CTRPv2_Results_v1.0.tsv"
+prepped_matrix_file <-
+  "Prepped_Data/Perturbation/CTRPv2-AUC_from-Simplicity_v1.0_prepped.rds"
+cell_line_metadata_file <-
+  "Prepped_Data/Meta/CCL_meta/CCLmeta_2025_prepped_RFG.rds"
+
+auc_column <- "AUC_all_ccl_CTRPv2_conc"
+
+# RFG drug-filter thresholds. These values are defined once so sensitivity
+# analyses and final filter flags cannot silently use different thresholds.
+minimum_available_auc_values <- 300
+maximum_censored_auc_percent <- 20
+minimum_retained_rse_percentile <- 0.80
+minimum_ccls_with_ic50_in_tested_range <- 5
+
+near_cutoff_rse <- 0.15
+```
+
+# Load the prepped matrix and source curve statistics
+
+The prepped matrix has already removed the severe-noise cell-line profiles
+identified in the `03_Prep` analysis. Drug-level QC metrics must be
+calculated using that same retained cell-line cohort.
+
+```{r load-data}
+ctrpv2_auc_prepped <- read_rds(here(prepped_matrix_file))
+ctrpv2_source <- read_tsv(
+  here(source_file),
+  na = c("NA", "NaN")
+)
+meta_ccl <- read_rds(here(cell_line_metadata_file))
+```
+
+```{r parse-and-map-source}
+rrid_to_ccl_id <- meta_ccl %>%
+  dplyr::select(CCL_ID, RRID) %>%
+  dplyr::filter(!is.na(RRID)) %>%
+  dplyr::distinct()
+
+ctrpv2_long <- ctrpv2_source %>%
+  separate_wider_delim(
+    Key,
+    delim = ":|:",
+    names = c("cell_line_key", "Drug"),
+    too_few = "align_start"
+  ) %>%
+  dplyr::mutate(
+    cell_line_name = str_trim(
+      str_remove(cell_line_key, "\\s*\\(RRID:.*$")
+    ),
+    RRID = str_extract(cell_line_key, "CVCL_[[:alnum:]]+")
+  ) %>%
+  dplyr::left_join(rrid_to_ccl_id, by = "RRID") %>%
+  dplyr::mutate(
+    Matrix_Row_ID = case_when(
+      !is.na(CCL_ID) ~ CCL_ID,
+      !is.na(RRID) ~ paste0(
+        str_remove_all(cell_line_name, "[^[:alnum:]]"),
+        "_",
+        str_remove_all(RRID, "_")
+      ),
+      TRUE ~ str_remove_all(cell_line_name, "[^[:alnum:]]")
+    ),
+    Has_AUC = !is.na(.data[[auc_column]]),
+    IC50_Within_Tested_Range =
+      Has_AUC &
+      !is.na(IC50) &
+      is.finite(IC50) &
+      !is.na(max_dose_uM) &
+      IC50 <= max_dose_uM
+  ) %>%
+  dplyr::filter(Matrix_Row_ID %in% rownames(ctrpv2_auc_prepped)) %>%
+  dplyr::select(
+    Matrix_Row_ID,
+    cell_line_name,
+    RRID,
+    Drug,
+    everything(),
+    -cell_line_key
+  )
+```
+
+## Cohort and duplicate checks
+
+```{r source-audit}
+duplicate_cell_drug_pairs <- ctrpv2_long %>%
+  dplyr::count(Matrix_Row_ID, Drug, name = "Records") %>%
+  dplyr::filter(Records > 1)
+
+matrix_rows_without_source_records <- setdiff(
+  rownames(ctrpv2_auc_prepped),
+  unique(ctrpv2_long$Matrix_Row_ID)
+)
+
+matrix_drugs_without_source_records <- setdiff(
+  colnames(ctrpv2_auc_prepped),
+  unique(ctrpv2_long$Drug)
+)
+
+if (nrow(duplicate_cell_drug_pairs) > 0) {
+  stop("Duplicate cell-line/drug pairs detected in the retained source data.")
+}
+
+if (length(matrix_rows_without_source_records) > 0) {
+  warning("Some prepped matrix rows have no matching source curve records.")
+}
+
+if (length(matrix_drugs_without_source_records) > 0) {
+  warning("Some prepped matrix drugs have no matching source curve records.")
+}
+
+tibble(
+  Prepped_Matrix_Cell_Lines = nrow(ctrpv2_auc_prepped),
+  Source_Cell_Lines = n_distinct(ctrpv2_long$Matrix_Row_ID),
+  Prepped_Matrix_Drugs = ncol(ctrpv2_auc_prepped),
+  Source_Drugs = n_distinct(ctrpv2_long$Drug),
+  Duplicate_Cell_Drug_Pairs = nrow(duplicate_cell_drug_pairs)
+)
+```
+
+# Build the drug-level QC table
+
+To control for cell-line-specific noise, retained curves are ranked by RSE
+within each cell line. A drug with a high median rank tends to fit worse than
+other drugs measured in the same cell lines.
+
+```{r rank-retained-rse-within-cell-lines}
+retained_rse_ranks <- ctrpv2_long %>%
+  dplyr::filter(Has_AUC) %>%
+  dplyr::group_by(Matrix_Row_ID) %>%
+  dplyr::mutate(
+    RSE_Percentile_Within_CCL_Retained_Curves = percent_rank(RSE)
+  ) %>%
+  dplyr::ungroup()
+
+drug_retained_rse_rank_summary <- retained_rse_ranks %>%
+  dplyr::group_by(Drug) %>%
+  dplyr::summarise(
+    Median_RSE_Percentile_Retained_Curves =
+      median(RSE_Percentile_Within_CCL_Retained_Curves),
+    Percent_Retained_Curves_Upper_RSE_Quartile =
+      100 * mean(RSE_Percentile_Within_CCL_Retained_Curves >= 0.75),
+    Percent_Retained_Curves_Upper_RSE_Decile =
+      100 * mean(RSE_Percentile_Within_CCL_Retained_Curves >= 0.90),
+    .groups = "drop"
+  )
+```
+
+```{r drug-qc-table}
+drug_qc <- ctrpv2_long %>%
+  dplyr::group_by(Drug) %>%
+  dplyr::summarise(
+    CCLs_Screened = n(),
+    AUC_Available = sum(Has_AUC),
+    AUC_Censored = sum(!Has_AUC),
+    Percent_AUC_Censored = 100 * mean(!Has_AUC),
+    Censored_High_RSE = sum(
+      !Has_AUC & !is.na(RSE) & RSE >= 0.20
+    ),
+    Censored_No_RSE = sum(!Has_AUC & is.na(RSE)),
+    Mean_RSE_Available = mean(RSE[Has_AUC]),
+    Median_RSE_Available = median(RSE[Has_AUC]),
+    RSE90_Available = quantile(RSE[Has_AUC], 0.90),
+    Percent_Available_RSE_At_Least_0_15 =
+      100 * mean(RSE[Has_AUC] >= near_cutoff_rse),
+    CCLs_With_IC50_In_Tested_Range = sum(IC50_Within_Tested_Range),
+    Percent_CCLs_With_IC50_In_Tested_Range =
+      100 * mean(IC50_Within_Tested_Range),
+    AUC_Minimum = min(.data[[auc_column]], na.rm = TRUE),
+    AUC_5th_Percentile =
+      quantile(.data[[auc_column]], 0.05, na.rm = TRUE),
+    AUC_Median = median(.data[[auc_column]], na.rm = TRUE),
+    AUC_IQR = IQR(.data[[auc_column]], na.rm = TRUE),
+    AUC_MAD = mad(.data[[auc_column]], na.rm = TRUE),
+    CCLs_With_AUC_Below_0_8 =
+      sum(.data[[auc_column]] < 0.80, na.rm = TRUE),
+    CCLs_With_AUC_Below_0_9 =
+      sum(.data[[auc_column]] < 0.90, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  dplyr::left_join(drug_retained_rse_rank_summary, by = "Drug") %>%
+  dplyr::mutate(
+    Is_Combination = str_detect(Drug, fixed("mol/mol"))
+  )
+
+if (nrow(drug_qc) != ncol(ctrpv2_auc_prepped)) {
+  stop("Drug QC table does not contain exactly one row per matrix drug.")
+}
+```
+
+# Bucket 1: usable cell-line coverage
+
+`CCLs_Screened` describes the experimental coverage. `AUC_Available` is the
+actual response sample size available to a regression model and is therefore
+used for filtering.
+
+```{r coverage-sensitivity}
+coverage_thresholds <- c(100, 200, 300, 400, 500)
+
+coverage_sensitivity <- tibble(
+  Minimum_CCLs = coverage_thresholds,
+  Drugs_Meeting_Screened_Threshold = map_int(
+    coverage_thresholds,
+    ~sum(drug_qc$CCLs_Screened >= .x)
+  ),
+  Drugs_Meeting_Available_AUC_Threshold = map_int(
+    coverage_thresholds,
+    ~sum(drug_qc$AUC_Available >= .x)
+  ),
+  Single_Drugs_Meeting_Available_AUC_Threshold = map_int(
+    coverage_thresholds,
+    ~sum(
+      drug_qc$AUC_Available >= .x &
+      !drug_qc$Is_Combination
+    )
+  )
+)
+
+coverage_sensitivity
+```
+
+```{r coverage-plot}
+ggplot(
+  drug_qc,
+  aes(
+    x = CCLs_Screened,
+    y = AUC_Available,
+    color = Percent_AUC_Censored
+  )
+) +
+  geom_abline(
+    slope = 1,
+    intercept = 0,
+    color = "grey60",
+    linetype = "dashed"
+  ) +
+  geom_hline(
+    yintercept = minimum_available_auc_values,
+    color = "#D7191C",
+    linetype = "dotted"
+  ) +
+  geom_point(alpha = 0.75, size = 2) +
+  scale_color_viridis_c(option = "magma", direction = -1) +
+  labs(
+    title = "Screened versus usable cell-line coverage by drug",
+    subtitle = paste(
+      "The horizontal line is the",
+      minimum_available_auc_values,
+      "available-AUC threshold"
+    ),
+    x = "Cell lines screened",
+    y = "Cell lines with an available AUC",
+    color = "AUC censored (%)"
+  ) +
+  theme_minimal()
+```
+
+# Bucket 2: fixed-ratio drug combinations
+
+All CTRPv2 combination names contain a molar-ratio suffix. As an additional
+audit, every drug name containing a colon should also be detected by this
+rule.
+
+```{r combination-audit}
+combination_audit <- drug_qc %>%
+  dplyr::filter(Is_Combination) %>%
+  dplyr::select(Drug, CCLs_Screened, AUC_Available) %>%
+  dplyr::arrange(Drug)
+
+colon_names_not_detected_as_combinations <- drug_qc %>%
+  dplyr::filter(str_detect(Drug, fixed(":")), !Is_Combination) %>%
+  dplyr::select(Drug)
+
+if (nrow(colon_names_not_detected_as_combinations) > 0) {
+  warning("Colon-containing drug names were not classified as combinations.")
+}
+
+tibble(
+  Total_Drugs = nrow(drug_qc),
+  Single_Drugs = sum(!drug_qc$Is_Combination),
+  Combination_Drugs = sum(drug_qc$Is_Combination)
+)
+
+combination_audit
+```
+
+# Bucket 3: noisy drug-response profiles
+
+The default rule requires both substantial censoring and consistently poor
+retained-curve RSE rank. The all-curve relationship is not used because AUC
+censoring is itself defined by RSE and would therefore be partly circular.
+
+```{r messiness-sensitivity}
+messiness_sensitivity <- crossing(
+  Maximum_Censored_AUC_Percent = c(10, 15, 20, 25, 30),
+  Minimum_Retained_RSE_Percentile = c(0.75, 0.80, 0.85, 0.90)
+) %>%
+  dplyr::mutate(
+    Single_Drugs_Failing = map2_int(
+      Maximum_Censored_AUC_Percent,
+      Minimum_Retained_RSE_Percentile,
+      ~sum(
+        !drug_qc$Is_Combination &
+        drug_qc$Percent_AUC_Censored > .x &
+        drug_qc$Median_RSE_Percentile_Retained_Curves > .y
+      )
+    )
+  )
+
+messiness_sensitivity
+```
+
+```{r messiness-plot}
+default_messy_drugs <- drug_qc %>%
+  dplyr::filter(
+    Percent_AUC_Censored > maximum_censored_auc_percent,
+    Median_RSE_Percentile_Retained_Curves >
+      minimum_retained_rse_percentile
+  )
+
+ggplot(
+  drug_qc,
+  aes(
+    x = Percent_AUC_Censored,
+    y = Median_RSE_Percentile_Retained_Curves,
+    size = AUC_Available,
+    color = Is_Combination
+  )
+) +
+  geom_vline(
+    xintercept = maximum_censored_auc_percent,
+    color = "grey50",
+    linetype = "dashed"
+  ) +
+  geom_hline(
+    yintercept = minimum_retained_rse_percentile,
+    color = "grey50",
+    linetype = "dashed"
+  ) +
+  geom_point(alpha = 0.65) +
+  geom_text(
+    data = default_messy_drugs,
+    aes(label = Drug),
+    color = "black",
+    size = 2.8,
+    nudge_y = 0.02,
+    check_overlap = TRUE
+  ) +
+  scale_y_continuous(
+    labels = scales::percent_format(accuracy = 1),
+    limits = c(0, 1)
+  ) +
+  scale_color_manual(values = c("FALSE" = "#2C7BB6", "TRUE" = "#D7191C")) +
+  labs(
+    title = "Drug censoring versus drug-adjusted retained RSE rank",
+    subtitle = "Dashed lines show the default joint messiness thresholds",
+    x = "Screened AUC values censored (%)",
+    y = "Median within-cell-line retained RSE percentile",
+    size = "Available AUCs",
+    color = "Combination"
+  ) +
+  theme_minimal()
+```
+
+```{r default-messy-drug-table}
+default_messy_drugs %>%
+  dplyr::arrange(
+    desc(Percent_AUC_Censored),
+    desc(Median_RSE_Percentile_Retained_Curves)
+  ) %>%
+  dplyr::select(
+    Drug,
+    Is_Combination,
+    CCLs_Screened,
+    AUC_Available,
+    Percent_AUC_Censored,
+    Median_RSE_Available,
+    RSE90_Available,
+    Median_RSE_Percentile_Retained_Curves,
+    Percent_Retained_Curves_Upper_RSE_Quartile
+  )
+```
+
+# Bucket 4: minimum strong-response signal
+
+An observed response is counted when the fitted absolute IC50 is finite and
+does not exceed the maximum concentration actually tested for that
+cell-line/drug pair. This avoids counting an extrapolated IC50 above the tested
+range.
+
+The AUC low-tail summaries are displayed alongside IC50 counts because partial
+inhibition can remain informative even when relative viability does not cross
+50%.
+
+```{r response-sensitivity}
+response_count_thresholds <- c(1, 3, 5, 10, 20, 50, 100)
+
+response_sensitivity <- tibble(
+  Minimum_CCLs_With_In_Range_IC50 = response_count_thresholds,
+  Single_Drugs_Passing = map_int(
+    response_count_thresholds,
+    ~sum(
+      !drug_qc$Is_Combination &
+      drug_qc$CCLs_With_IC50_In_Tested_Range >= .x
+    )
+  ),
+  Single_Drugs_Failing = map_int(
+    response_count_thresholds,
+    ~sum(
+      !drug_qc$Is_Combination &
+      drug_qc$CCLs_With_IC50_In_Tested_Range < .x
+    )
+  )
+)
+
+response_sensitivity
+```
+
+```{r response-signal-plot}
+ggplot(
+  dplyr::filter(drug_qc, !Is_Combination),
+  aes(
+    x = AUC_Available,
+    y = CCLs_With_IC50_In_Tested_Range,
+    color = AUC_5th_Percentile
+  )
+) +
+  geom_hline(
+    yintercept = minimum_ccls_with_ic50_in_tested_range,
+    color = "#D7191C",
+    linetype = "dashed"
+  ) +
+  geom_point(alpha = 0.75, size = 2) +
+  scale_y_sqrt(
+    breaks = c(0, 5, 20, 100, 300, 500, 800)
+  ) +
+  scale_color_viridis_c(option = "viridis", direction = -1) +
+  labs(
+    title = "Strong-response counts among single drugs",
+    subtitle = paste(
+      "The dashed line requires at least",
+      minimum_ccls_with_ic50_in_tested_range,
+      "CCLs with IC50 within the tested range"
+    ),
+    x = "Available AUC values",
+    y = "CCLs with IC50 within the tested range",
+    color = "AUC 5th percentile"
+  ) +
+  theme_minimal()
+```
+
+```{r low-response-drug-review}
+low_response_drug_review <- drug_qc %>%
+  dplyr::filter(
+    !Is_Combination,
+    CCLs_With_IC50_In_Tested_Range <
+      minimum_ccls_with_ic50_in_tested_range
+  ) %>%
+  dplyr::arrange(
+    CCLs_With_IC50_In_Tested_Range,
+    AUC_5th_Percentile
+  ) %>%
+  dplyr::select(
+    Drug,
+    AUC_Available,
+    CCLs_With_IC50_In_Tested_Range,
+    AUC_Minimum,
+    AUC_5th_Percentile,
+    AUC_Median,
+    AUC_IQR,
+    CCLs_With_AUC_Below_0_8,
+    CCLs_With_AUC_Below_0_9
+  )
+
+partial_response_review <- low_response_drug_review %>%
+  dplyr::summarise(
+    Drugs_Failing_IC50_Count = n(),
+    Drugs_With_Any_AUC_Below_0_8 =
+      sum(CCLs_With_AUC_Below_0_8 > 0),
+    Drugs_With_At_Least_5_AUCs_Below_0_8 =
+      sum(CCLs_With_AUC_Below_0_8 >= 5),
+    Drugs_With_At_Least_5_AUCs_Below_0_9 =
+      sum(CCLs_With_AUC_Below_0_9 >= 5)
+  )
+
+partial_response_review
+low_response_drug_review
+```
+
+# Combine independent filter flags
+
+```{r filter-flags}
+collapse_filter_reasons <- function(
+  fails_coverage,
+  fails_combination,
+  fails_messiness,
+  fails_response
+) {
+  reasons <- c(
+    "Insufficient available AUC coverage",
+    "Fixed-ratio drug combination",
+    "High censoring and poor retained RSE rank",
+    "Insufficient IC50 responses within tested range"
+  )
+  failed <- c(
+    fails_coverage,
+    fails_combination,
+    fails_messiness,
+    fails_response
+  )
+
+  if (!any(failed)) {
+    return("Retained")
+  }
+
+  paste(reasons[failed], collapse = "; ")
+}
+
+drug_filter_audit <- drug_qc %>%
+  dplyr::mutate(
+    Fails_Coverage =
+      AUC_Available < minimum_available_auc_values,
+    Fails_Combination = Is_Combination,
+    Fails_Messiness =
+      Percent_AUC_Censored > maximum_censored_auc_percent &
+      Median_RSE_Percentile_Retained_Curves >
+        minimum_retained_rse_percentile,
+    Fails_Response_Signal =
+      CCLs_With_IC50_In_Tested_Range <
+        minimum_ccls_with_ic50_in_tested_range,
+    Keep_Drug = !(
+      Fails_Coverage |
+      Fails_Combination |
+      Fails_Messiness |
+      Fails_Response_Signal
+    ),
+    Filter_Reasons = pmap_chr(
+      list(
+        Fails_Coverage,
+        Fails_Combination,
+        Fails_Messiness,
+        Fails_Response_Signal
+      ),
+      collapse_filter_reasons
+    )
+  )
+```
+
+# Ordinal drug-concern profiles
+
+The hard filter audit answers whether a drug passes the current RFG rules.
+The complementary concern table preserves more resolution for future lax or
+strict filtering. Concern categories use fixed, interpretable cut points
+rather than empirical sextiles; empirical quantiles would label some drugs
+`Extreme` even if the entire dataset were high quality.
+
+Concern points are ordered from 0 (`None`) to 5 (`Extreme`). The overall
+category is the worst individual bucket, while `Total_Concern_Points` captures
+accumulated moderate concerns. A continuous relative index is included only as
+a tie-breaker for ranking drugs within the same ordinal profile.
+
+```{r concern-scale-functions}
+concern_labels <- c(
+  "None",
+  "Minimal",
+  "Low",
+  "Medium",
+  "High",
+  "Extreme"
+)
+
+concern_factor <- function(score) {
+  factor(
+    concern_labels[score + 1],
+    levels = concern_labels,
+    ordered = TRUE
+  )
+}
+
+coverage_concern_score <- function(available_auc) {
+  case_when(
+    available_auc >= 500 ~ 0L,
+    available_auc >= 400 ~ 1L,
+    available_auc >= 300 ~ 2L,
+    available_auc >= 200 ~ 3L,
+    available_auc >= 100 ~ 4L,
+    TRUE ~ 5L
+  )
+}
+
+censoring_concern_score <- function(percent_censored) {
+  case_when(
+    percent_censored <= 5 ~ 0L,
+    percent_censored <= 10 ~ 1L,
+    percent_censored <= 15 ~ 2L,
+    percent_censored <= 20 ~ 3L,
+    percent_censored <= 30 ~ 4L,
+    TRUE ~ 5L
+  )
+}
+
+retained_rse_concern_score <- function(median_rse_percentile) {
+  case_when(
+    median_rse_percentile <= 0.50 ~ 0L,
+    median_rse_percentile <= 0.65 ~ 1L,
+    median_rse_percentile <= 0.75 ~ 2L,
+    median_rse_percentile <= 0.80 ~ 3L,
+    median_rse_percentile <= 0.90 ~ 4L,
+    TRUE ~ 5L
+  )
+}
+
+response_concern_score <- function(ccls_with_in_range_ic50) {
+  case_when(
+    ccls_with_in_range_ic50 >= 100 ~ 0L,
+    ccls_with_in_range_ic50 >= 50 ~ 1L,
+    ccls_with_in_range_ic50 >= 20 ~ 2L,
+    ccls_with_in_range_ic50 >= 10 ~ 3L,
+    ccls_with_in_range_ic50 >= 5 ~ 4L,
+    TRUE ~ 5L
+  )
+}
+```
+
+## Concern-scale key
+
+The messiness category is the worse of its censoring and retained-RSE
+subcategories. This intentionally surfaces either type of concern, whereas the
+hard messiness exclusion requires both conditions.
+
+```{r concern-scale-key}
+drug_concern_scale_key <- tribble(
+  ~Bucket, ~Concern, ~Points, ~Definition,
+  "Coverage", "None", 0L, "At least 500 available AUC values",
+  "Coverage", "Minimal", 1L, "400-499 available AUC values",
+  "Coverage", "Low", 2L, "300-399 available AUC values",
+  "Coverage", "Medium", 3L, "200-299 available AUC values",
+  "Coverage", "High", 4L, "100-199 available AUC values",
+  "Coverage", "Extreme", 5L, "Fewer than 100 available AUC values",
+  "Combination", "None", 0L, "Single drug",
+  "Combination", "Extreme", 5L, "Fixed-ratio drug combination",
+  "Messiness: censoring", "None", 0L, "At most 5% of screened AUCs censored",
+  "Messiness: censoring", "Minimal", 1L, ">5% to 10% censored",
+  "Messiness: censoring", "Low", 2L, ">10% to 15% censored",
+  "Messiness: censoring", "Medium", 3L, ">15% to 20% censored",
+  "Messiness: censoring", "High", 4L, ">20% to 30% censored",
+  "Messiness: censoring", "Extreme", 5L, "More than 30% censored",
+  "Messiness: retained RSE", "None", 0L, "Median retained RSE percentile <=50%",
+  "Messiness: retained RSE", "Minimal", 1L, ">50% to 65%",
+  "Messiness: retained RSE", "Low", 2L, ">65% to 75%",
+  "Messiness: retained RSE", "Medium", 3L, ">75% to 80%",
+  "Messiness: retained RSE", "High", 4L, ">80% to 90%",
+  "Messiness: retained RSE", "Extreme", 5L, "Above 90%",
+  "Response signal", "None", 0L, "At least 100 CCLs with in-range IC50",
+  "Response signal", "Minimal", 1L, "50-99 CCLs with in-range IC50",
+  "Response signal", "Low", 2L, "20-49 CCLs with in-range IC50",
+  "Response signal", "Medium", 3L, "10-19 CCLs with in-range IC50",
+  "Response signal", "High", 4L, "5-9 CCLs with in-range IC50",
+  "Response signal", "Extreme", 5L, "Fewer than 5 CCLs with in-range IC50"
+) %>%
+  dplyr::mutate(
+    Concern = factor(
+      Concern,
+      levels = concern_labels,
+      ordered = TRUE
+    )
+  )
+
+drug_concern_scale_key
+```
+
+## Drug concern table
+
+The continuous index averages three empirical relative concerns: low coverage,
+messiness, and weak response signal. Combination status remains a separate
+attribution concern and is not averaged into the quality index.
+
+```{r drug-concern-table}
+drug_concern_audit <- drug_filter_audit %>%
+  dplyr::mutate(
+    Coverage_Concern_Points =
+      coverage_concern_score(AUC_Available),
+    Combination_Concern_Points =
+      if_else(Is_Combination, 5L, 0L),
+    Censoring_Concern_Points =
+      censoring_concern_score(Percent_AUC_Censored),
+    Retained_RSE_Concern_Points =
+      retained_rse_concern_score(
+        Median_RSE_Percentile_Retained_Curves
+      ),
+    Messiness_Concern_Points = pmax(
+      Censoring_Concern_Points,
+      Retained_RSE_Concern_Points
+    ),
+    Response_Signal_Concern_Points =
+      response_concern_score(
+        CCLs_With_IC50_In_Tested_Range
+      ),
+    Overall_Concern_Points = pmax(
+      Coverage_Concern_Points,
+      Combination_Concern_Points,
+      Messiness_Concern_Points,
+      Response_Signal_Concern_Points
+    ),
+    Total_Concern_Points =
+      Coverage_Concern_Points +
+      Combination_Concern_Points +
+      Messiness_Concern_Points +
+      Response_Signal_Concern_Points,
+    Coverage_Relative_Concern =
+      1 - percent_rank(AUC_Available),
+    Censoring_Relative_Concern =
+      percent_rank(Percent_AUC_Censored),
+    Messiness_Relative_Concern = pmax(
+      Censoring_Relative_Concern,
+      Median_RSE_Percentile_Retained_Curves
+    ),
+    Response_Signal_Relative_Concern =
+      1 - percent_rank(CCLs_With_IC50_In_Tested_Range),
+    Continuous_Concern_Index = rowMeans(
+      cbind(
+        Coverage_Relative_Concern,
+        Messiness_Relative_Concern,
+        Response_Signal_Relative_Concern
+      )
+    ),
+    Coverage_Concern =
+      concern_factor(Coverage_Concern_Points),
+    Combination_Concern =
+      concern_factor(Combination_Concern_Points),
+    Messiness_Concern =
+      concern_factor(Messiness_Concern_Points),
+    Response_Signal_Concern =
+      concern_factor(Response_Signal_Concern_Points),
+    Overall_Concern =
+      concern_factor(Overall_Concern_Points)
+  )
+
+single_agent_concern_ranks <- drug_concern_audit %>%
+  dplyr::filter(!Is_Combination) %>%
+  dplyr::arrange(
+    Overall_Concern_Points,
+    Total_Concern_Points,
+    Continuous_Concern_Index
+  ) %>%
+  dplyr::mutate(Single_Agent_Concern_Rank = row_number()) %>%
+  dplyr::select(Drug, Single_Agent_Concern_Rank)
+
+drug_concern_audit <- drug_concern_audit %>%
+  dplyr::left_join(single_agent_concern_ranks, by = "Drug") %>%
+  dplyr::select(
+    Drug,
+    Coverage_Concern,
+    Combination_Concern,
+    Messiness_Concern,
+    Response_Signal_Concern,
+    Overall_Concern,
+    Total_Concern_Points,
+    Continuous_Concern_Index,
+    Single_Agent_Concern_Rank,
+    Keep_Drug,
+    AUC_Available,
+    Percent_AUC_Censored,
+    Median_RSE_Percentile_Retained_Curves,
+    CCLs_With_IC50_In_Tested_Range,
+    CCLs_With_AUC_Below_0_8,
+    CCLs_With_AUC_Below_0_9,
+    dplyr::everything()
+  )
+```
+
+```{r concern-summary-and-best-ten}
+concern_bucket_summary <- bind_rows(
+  drug_concern_audit %>%
+    dplyr::count(Concern = Coverage_Concern, name = "Drugs") %>%
+    dplyr::mutate(Bucket = "Coverage"),
+  drug_concern_audit %>%
+    dplyr::count(Concern = Combination_Concern, name = "Drugs") %>%
+    dplyr::mutate(Bucket = "Combination"),
+  drug_concern_audit %>%
+    dplyr::count(Concern = Messiness_Concern, name = "Drugs") %>%
+    dplyr::mutate(Bucket = "Messiness"),
+  drug_concern_audit %>%
+    dplyr::count(Concern = Response_Signal_Concern, name = "Drugs") %>%
+    dplyr::mutate(Bucket = "Response signal"),
+  drug_concern_audit %>%
+    dplyr::count(Concern = Overall_Concern, name = "Drugs") %>%
+    dplyr::mutate(Bucket = "Overall")
+) %>%
+  dplyr::select(Bucket, Concern, Drugs) %>%
+  dplyr::arrange(Bucket, Concern)
+
+best_10_lowest_concern_drugs <- drug_concern_audit %>%
+  dplyr::filter(Keep_Drug, !Is_Combination) %>%
+  dplyr::arrange(Single_Agent_Concern_Rank) %>%
+  dplyr::slice_head(n = 10) %>%
+  dplyr::select(
+    Drug,
+    Single_Agent_Concern_Rank,
+    Coverage_Concern,
+    Messiness_Concern,
+    Response_Signal_Concern,
+    Overall_Concern,
+    Total_Concern_Points,
+    Continuous_Concern_Index,
+    AUC_Available,
+    Percent_AUC_Censored,
+    Median_RSE_Percentile_Retained_Curves,
+    CCLs_With_IC50_In_Tested_Range
+  )
+
+concern_bucket_summary
+best_10_lowest_concern_drugs
+```
+
+## Bucket counts, overlaps, and filtering waterfall
+
+```{r bucket-summary}
+independent_bucket_summary <- tibble(
+  Filter_Bucket = c(
+    "Insufficient available AUC coverage",
+    "Fixed-ratio drug combination",
+    "High censoring and poor retained RSE rank",
+    "Insufficient IC50 responses within tested range"
+  ),
+  Drugs_Failing = c(
+    sum(drug_filter_audit$Fails_Coverage),
+    sum(drug_filter_audit$Fails_Combination),
+    sum(drug_filter_audit$Fails_Messiness),
+    sum(drug_filter_audit$Fails_Response_Signal)
+  )
+)
+
+filter_overlap_summary <- drug_filter_audit %>%
+  dplyr::count(
+    Fails_Coverage,
+    Fails_Combination,
+    Fails_Messiness,
+    Fails_Response_Signal,
+    name = "Drugs"
+  ) %>%
+  dplyr::arrange(desc(Drugs))
+
+filtering_waterfall <- tibble(
+  Step = c(
+    "Starting drugs",
+    "After available-AUC coverage",
+    "After combination removal",
+    "After messiness filter",
+    "After response-signal filter"
+  ),
+  Drugs_Remaining = c(
+    nrow(drug_filter_audit),
+    sum(!drug_filter_audit$Fails_Coverage),
+    sum(
+      !drug_filter_audit$Fails_Coverage &
+      !drug_filter_audit$Fails_Combination
+    ),
+    sum(
+      !drug_filter_audit$Fails_Coverage &
+      !drug_filter_audit$Fails_Combination &
+      !drug_filter_audit$Fails_Messiness
+    ),
+    sum(drug_filter_audit$Keep_Drug)
+  )
+)
+
+independent_bucket_summary
+filter_overlap_summary
+filtering_waterfall
+```
+
+```{r waterfall-plot}
+filtering_waterfall %>%
+  dplyr::mutate(Step = fct_reorder(Step, Drugs_Remaining)) %>%
+  ggplot(aes(x = Step, y = Drugs_Remaining)) +
+  geom_col(fill = "#2C7BB6") +
+  geom_text(aes(label = Drugs_Remaining), hjust = 1.15, color = "white") +
+  coord_flip() +
+  labs(
+    title = "CTRPv2 drug-filtering waterfall",
+    x = NULL,
+    y = "Drugs remaining"
+  ) +
+  theme_minimal()
+```
+
+# Create and save the filtered matrix
+
+```{r create-filtered-matrix}
+drugs_to_keep <- drug_filter_audit %>%
+  dplyr::filter(Keep_Drug) %>%
+  dplyr::pull(Drug)
+
+drugs_to_exclude <- drug_filter_audit %>%
+  dplyr::filter(!Keep_Drug) %>%
+  dplyr::pull(Drug)
+
+if (!all(drugs_to_keep %in% colnames(ctrpv2_auc_prepped))) {
+  stop("Some retained drugs are missing from the prepped AUC matrix.")
+}
+
+ctrpv2_auc_filtered_rfg <- ctrpv2_auc_prepped[
+  ,
+  colnames(ctrpv2_auc_prepped) %in% drugs_to_keep,
+  drop = FALSE
+]
+
+filter_output_summary <- tibble(
+  Cell_Lines = nrow(ctrpv2_auc_filtered_rfg),
+  Drugs_Before = ncol(ctrpv2_auc_prepped),
+  Drugs_Excluded = length(drugs_to_exclude),
+  Drugs_After = ncol(ctrpv2_auc_filtered_rfg),
+  Available_AUCs_After = sum(!is.na(ctrpv2_auc_filtered_rfg)),
+  Matrix_Completeness_Percent =
+    100 * mean(!is.na(ctrpv2_auc_filtered_rfg))
+)
+
+filter_output_summary
+
+drug_filter_audit %>%
+  dplyr::filter(!Keep_Drug) %>%
+  dplyr::select(
+    Drug,
+    Filter_Reasons,
+    AUC_Available,
+    Percent_AUC_Censored,
+    Median_RSE_Percentile_Retained_Curves,
+    CCLs_With_IC50_In_Tested_Range
+  ) %>%
+  dplyr::arrange(Filter_Reasons, Drug)
+```
+
+```{r save-filtered-output}
+attr(ctrpv2_auc_filtered_rfg, "source_file") <- source_file
+attr(ctrpv2_auc_filtered_rfg, "prepped_matrix_file") <- prepped_matrix_file
+attr(ctrpv2_auc_filtered_rfg, "response_measure") <- auc_column
+attr(ctrpv2_auc_filtered_rfg, "row_identifier") <- attr(
+  ctrpv2_auc_prepped,
+  "row_identifier"
+)
+attr(ctrpv2_auc_filtered_rfg, "column_identifier") <- "Simplicity drug name"
+attr(ctrpv2_auc_filtered_rfg, "filtering_note") <- paste(
+  "RFG filters: AUC_Available >=",
+  minimum_available_auc_values,
+  "; remove fixed-ratio combinations;",
+  "remove drugs with Percent_AUC_Censored >",
+  maximum_censored_auc_percent,
+  "and Median_RSE_Percentile_Retained_Curves >",
+  minimum_retained_rse_percentile,
+  "; require CCLs_With_IC50_In_Tested_Range >=",
+  minimum_ccls_with_ic50_in_tested_range
+)
+attr(ctrpv2_auc_filtered_rfg, "excluded_drugs") <- drugs_to_exclude
+
+write_rds(
+  ctrpv2_auc_filtered_rfg,
+  here(
+    "Prepped_Data/Perturbation/",
+    "CTRPv2-AUC_from-Simplicity_v1.0_filtered_RFG.rds"
+  )
+)
+
+write.csv(
+  ctrpv2_auc_filtered_rfg,
+  here(
+    "Prepped_Data/Perturbation/",
+    "CTRPv2-AUC_from-Simplicity_v1.0_filtered_RFG.csv"
+  )
+)
+
+write_csv(
+  drug_filter_audit,
+  here(
+    "Prepped_Data/Meta/Perturbation_meta/",
+    "CTRPv2-AUC_from-Simplicity_v1.0_drug-filter-audit_RFG.csv"
+  )
+)
+
+write_csv(
+  drug_concern_audit,
+  here(
+    "Prepped_Data/Meta/Perturbation_meta/",
+    "CTRPv2-AUC_from-Simplicity_v1.0_drug-concern-audit_RFG.csv"
+  )
+)
+
+write_csv(
+  drug_concern_scale_key,
+  here(
+    "Prepped_Data/Meta/Perturbation_meta/",
+    "CTRPv2-AUC_from-Simplicity_v1.0_drug-concern-scale-key_RFG.csv"
+  )
+)
+```

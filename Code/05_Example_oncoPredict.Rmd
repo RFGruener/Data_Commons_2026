@@ -1,0 +1,867 @@
+---
+title: "Example oncoPredict Workflow: DepMap/CTRPv2 to TCGA-BRCA"
+author:
+  - "Robert Gruener"
+date: "date_created: `r format(Sys.time(), '%d %B, %Y')`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 2
+---
+
+# Objectives
+
+This file gives a minimal example of applying the filtered DepMap/CTRPv2
+training data to a breast-cancer test dataset with `oncoPredict`. It:
+
+1. loads the RFG-filtered expression and drug-response matrices;
+2. loads the example TCGA-BRCA expression data bundled with `TCGAbiolinks`;
+3. resolves gene symbols with the project HGNC alias resource and keeps a
+   one-to-one common gene universe;
+4. applies ComBat through `oncoPredict:::homogenizeData()`;
+5. selects model-facing genes using training-data variability;
+6. optionally winsorizes extreme values using training-derived cutoffs;
+7. standardizes both datasets using training-derived means and SDs; and
+8. predicts response to the first five filtered CTRPv2 drugs with ridge
+   regression through `oncoPredict::calcPhenotype()`.
+
+The bundled `TCGAbiolinks::dataBRCA` object makes this example runnable without
+a GDC download, but its help page does not document the expression units as
+TPM. Before harmonization, this workflow checks whether the test values appear
+logged or linear. It applies `log2(x + 1)` when the values are clearly
+unlogged, warns when scale must be inferred, and stops when the scale is
+ambiguous or contradicts declared units. A distributional check can assess
+scale, but it cannot prove that an undocumented matrix contains TPM.
+
+For an analysis, query the GDC API and use the `tpm_unstrand` assay from current
+`STAR - Counts` files, as shown in the optional chunk below. That produces
+documented TPM values and may also retrieve a more current GDC release than the
+package example data.
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  message = FALSE,
+  warning = FALSE,
+  cache = FALSE
+)
+knitr::opts_knit$set(root.dir = here::here())
+
+required_packages <- c(
+  "here",
+  "tidyverse",
+  "matrixStats",
+  "oncoPredict",
+  "TCGAbiolinks"
+)
+missing_packages <- required_packages[
+  !vapply(required_packages, requireNamespace, logical(1), quietly = TRUE)
+]
+
+if (length(missing_packages) > 0) {
+  stop(
+    "Install required package(s) before running this example: ",
+    paste(missing_packages, collapse = ", ")
+  )
+}
+
+library(here)
+library(tidyverse)
+library(matrixStats)
+```
+
+# Parameters
+
+```{r parameters}
+set.seed(2026)
+
+n_drugs <- 5
+minimum_samples <- 5
+
+# Choose either "top_n" or "mad_fraction".
+feature_selection_method <- "top_n"
+top_n_variable_genes <- 5000
+fraction_low_mad_to_remove <- 0.25
+
+# Winsorization is fit using training samples only.
+winsorize_extreme_genes <- TRUE
+extreme_robust_z_threshold <- 10
+winsor_lower_probability <- 0.01
+winsor_upper_probability <- 0.99
+```
+
+# 5. Load training and test data
+
+The filtered DepMap expression matrix has samples in rows and genes in columns.
+`oncoPredict` requires genes in rows and samples in columns, so it is
+transposed below. CTRPv2 AUC rows are ordered to the same training `CCL_ID`s.
+
+```{r load-training-data}
+training_expression_file <- here(
+  "Prepped_Data", "Omics",
+  "GeneExpressionMat_DepMap25Q2_filtered_RFG.rds"
+)
+training_response_file <- here(
+  "Prepped_Data", "Perturbation",
+  "CTRPv2-AUC_from-Simplicity_v1.0_filtered_RFG.rds"
+)
+gene_metadata_file <- here(
+  "Prepped_Data", "Meta", "Omics_meta", "02_Meta_GeneExpression",
+  "gene_metadata.csv"
+)
+hgnc_alias_file <- here(
+  "Prepped_Data", "Meta", "Omics_meta", "02_Meta_GeneExpression",
+  "hgnc_gene_aliases.csv"
+)
+
+expression_by_sample <- read_rds(training_expression_file)
+drug_response <- read_rds(training_response_file)
+gene_metadata <- read_csv(gene_metadata_file, show_col_types = FALSE)
+hgnc_aliases <- read_csv(hgnc_alias_file, show_col_types = FALSE)
+
+if (!identical(attr(expression_by_sample, "expression_units"), "TPMLogp1")) {
+  stop("The filtered DepMap expression matrix must contain TPMLogp1 values.")
+}
+
+training_ccls <- rownames(expression_by_sample)[
+  rownames(expression_by_sample) %in% rownames(drug_response)
+]
+
+if (length(training_ccls) < minimum_samples) {
+  stop("Too few CCL_IDs overlap between expression and drug response.")
+}
+if (ncol(drug_response) < n_drugs) {
+  stop("The filtered drug-response matrix contains fewer than five drugs.")
+}
+
+training_expression <- t(
+  expression_by_sample[training_ccls, , drop = FALSE]
+)
+training_response <- drug_response[
+  training_ccls,
+  seq_len(n_drugs),
+  drop = FALSE
+]
+
+stopifnot(identical(colnames(training_expression), rownames(training_response)))
+
+dim(training_expression)
+dim(training_response)
+colnames(training_response)
+```
+
+# Validate test-expression units
+
+Declared units are more reliable than a distributional heuristic. Use
+`declared_units = "TPM"` for known linear TPM or
+`declared_units = "log2(TPM+1)"` for known transformed TPM. Use `"unknown"`
+only when the source does not document its units.
+
+For an unknown matrix, values are considered clearly unlogged when the 99th
+percentile is above 50 or the maximum is above 100. They are considered likely
+logged when the 99th percentile is no greater than 25 and the maximum is no
+greater than 50. Values between these regions are treated as ambiguous and
+cause an error rather than risking an incorrect transformation.
+
+```{r test-expression-unit-function}
+prepare_test_log2_tpm <- function(
+    expression_mat,
+    declared_units = c("unknown", "TPM", "log2(TPM+1)")
+) {
+  declared_units <- match.arg(declared_units)
+
+  if (!is.matrix(expression_mat) || !is.numeric(expression_mat)) {
+    stop("Test expression data must be a numeric matrix.")
+  }
+  if (anyNA(expression_mat) || any(!is.finite(expression_mat))) {
+    stop("Test expression data contain missing or non-finite values.")
+  }
+  if (any(expression_mat < 0)) {
+    stop(
+      "Test expression data contain negative values and cannot represent ",
+      "TPM or log2(TPM + 1)."
+    )
+  }
+
+  scale_summary <- quantile(
+    expression_mat,
+    probs = c(0.5, 0.95, 0.99, 1),
+    na.rm = TRUE,
+    names = FALSE
+  )
+  names(scale_summary) <- c("median", "q95", "q99", "maximum")
+
+  clearly_unlogged <-
+    scale_summary[["q99"]] > 50 |
+    scale_summary[["maximum"]] > 100
+  likely_logged <-
+    scale_summary[["q99"]] <= 25 &
+    scale_summary[["maximum"]] <= 50
+
+  if (declared_units == "TPM") {
+    transformed_mat <- log2(expression_mat + 1)
+    action <- "Applied log2(TPM + 1) to declared linear TPM."
+    units_inferred <- FALSE
+  } else if (declared_units == "log2(TPM+1)") {
+    if (clearly_unlogged) {
+      stop(
+        "Test data are declared as log2(TPM + 1) but their distribution ",
+        "appears unlogged. Verify the source units before continuing."
+      )
+    }
+
+    transformed_mat <- expression_mat
+    action <- "No transformation; input declared log2(TPM + 1)."
+    units_inferred <- FALSE
+  } else if (clearly_unlogged) {
+    warning(
+      "Test expression values appear unlogged, so log2(x + 1) will be ",
+      "applied. The scale check cannot establish that the source values are ",
+      "TPM."
+    )
+    transformed_mat <- log2(expression_mat + 1)
+    action <- paste(
+      "Applied log2(x + 1) because undocumented test values appeared",
+      "unlogged; TPM status remains unverified."
+    )
+    units_inferred <- TRUE
+  } else if (likely_logged) {
+    warning(
+      "Test expression values appear logged and will not be transformed, ",
+      "but the scale check cannot establish that they are log2(TPM + 1)."
+    )
+    transformed_mat <- expression_mat
+    action <- paste(
+      "No transformation because undocumented test values appeared logged;",
+      "TPM status remains unverified."
+    )
+    units_inferred <- TRUE
+  } else {
+    stop(
+      "The test-expression scale is ambiguous. Set declared_units to TPM or ",
+      "log2(TPM+1) only after verifying the data source."
+    )
+  }
+
+  transformed_summary <- quantile(
+    transformed_mat,
+    probs = c(0.5, 0.95, 0.99, 1),
+    na.rm = TRUE,
+    names = FALSE
+  )
+  names(transformed_summary) <- names(scale_summary)
+
+  list(
+    expression = transformed_mat,
+    audit = list(
+      declared_units = declared_units,
+      units_inferred = units_inferred,
+      action = action,
+      input_scale_summary = scale_summary,
+      output_scale_summary = transformed_summary
+    )
+  )
+}
+```
+
+The installed `TCGAbiolinks` example contains five TCGA-BRCA primary tumors.
+TCGA sample-type code `01` denotes a primary solid tumor.
+
+```{r load-packaged-tcga-brca, warning=TRUE}
+data("dataBRCA", package = "TCGAbiolinks")
+
+tcga_brca_raw <- as.matrix(dataBRCA)
+storage.mode(tcga_brca_raw) <- "double"
+
+primary_tumor_samples <- substr(colnames(tcga_brca_raw), 14, 15) == "01"
+tcga_brca_raw <- tcga_brca_raw[
+  ,
+  primary_tumor_samples,
+  drop = FALSE
+]
+
+if (ncol(tcga_brca_raw) < minimum_samples) {
+  stop(
+    "The installed TCGAbiolinks example contains fewer than ",
+    minimum_samples,
+    " TCGA-BRCA primary tumors."
+  )
+}
+if (anyNA(tcga_brca_raw) || any(tcga_brca_raw < 0)) {
+  stop("The bundled TCGA-BRCA expression matrix must be nonnegative and complete.")
+}
+
+# TCGAbiolinks does not document dataBRCA as TPM, so its units remain unknown.
+test_expression_prepared <- prepare_test_log2_tpm(
+  tcga_brca_raw,
+  declared_units = "unknown"
+)
+test_expression <- test_expression_prepared$expression
+test_expression_unit_audit <- test_expression_prepared$audit
+
+dim(test_expression)
+test_expression_unit_audit
+```
+
+## Optional current GDC TPM data
+
+This chunk is not run automatically. It follows the current TCGAbiolinks query
+pattern for GDC harmonized gene-expression data. See the
+[TCGAbiolinks GDC query documentation](https://bioconductor.org/packages/release/bioc/vignettes/TCGAbiolinks/inst/doc/query.html).
+
+```{r optional-current-gdc-tpm, eval=FALSE}
+library(TCGAbiolinks)
+library(SummarizedExperiment)
+
+brca_query <- GDCquery(
+  project = "TCGA-BRCA",
+  data.category = "Transcriptome Profiling",
+  data.type = "Gene Expression Quantification",
+  workflow.type = "STAR - Counts",
+  sample.type = "Primary Tumor"
+)
+
+GDCdownload(brca_query, method = "api", files.per.chunk = 50)
+brca_se <- GDCprepare(brca_query)
+
+if (!"tpm_unstrand" %in% assayNames(brca_se)) {
+  stop("The prepared GDC object does not contain a tpm_unstrand assay.")
+}
+
+test_expression_raw <- assay(brca_se, "tpm_unstrand")
+
+# GDC STAR matrices use Ensembl row IDs. Assign gene symbols from rowData
+# before running the HGNC resolution section below.
+if (!"gene_name" %in% names(rowData(brca_se))) {
+  stop("The prepared GDC object does not contain rowData gene_name values.")
+}
+rownames(test_expression_raw) <- rowData(brca_se)$gene_name
+
+test_expression_prepared <- prepare_test_log2_tpm(
+  test_expression_raw,
+  declared_units = "TPM"
+)
+test_expression <- test_expression_prepared$expression
+test_expression_unit_audit <- test_expression_prepared$audit
+```
+
+# 6. Define a one-to-one common gene universe
+
+The HGNC alias table gives approved symbols priority over previous symbols and
+aliases. Only unambiguous preferred mappings are used. Genes are discarded if
+they cannot be resolved or if multiple source rows resolve to the same approved
+symbol in either dataset.
+
+```{r gene-resolution-functions}
+standardize_gene_symbols <- function(gene_symbols) {
+  gene_symbols %>%
+    as.character() %>%
+    str_trim() %>%
+    str_replace("\\s*\\([^\\)]*\\)\\s*$", "") %>%
+    str_replace("_HUMAN$", "") %>%
+    str_to_upper()
+}
+
+hgnc_resolution <- hgnc_aliases %>%
+  filter(
+    is_preferred_mapping,
+    !is_ambiguous_preferred_mapping
+  ) %>%
+  distinct(lookup_symbol, approved_symbol) %>%
+  add_count(lookup_symbol, name = "n_resolved_symbols") %>%
+  filter(n_resolved_symbols == 1) %>%
+  select(-n_resolved_symbols)
+
+resolve_expression_rows <- function(source_gene_ids, input_symbols) {
+  standardized_symbols <- standardize_gene_symbols(input_symbols)
+  resolution_index <- match(
+    standardized_symbols,
+    hgnc_resolution$lookup_symbol
+  )
+
+  tibble(
+    source_gene_id = source_gene_ids,
+    input_symbol = standardized_symbols,
+    approved_symbol = hgnc_resolution$approved_symbol[resolution_index],
+    is_hgnc_resolved = !is.na(approved_symbol)
+  ) %>%
+    group_by(approved_symbol) %>%
+    mutate(
+      n_rows_for_approved_symbol = if_else(
+        is.na(approved_symbol),
+        NA_integer_,
+        n()
+      )
+    ) %>%
+    ungroup() %>%
+    mutate(
+      is_one_to_one = is_hgnc_resolved &
+        n_rows_for_approved_symbol == 1
+    )
+}
+```
+
+The bundled TCGA object uses `SYMBOL|EntrezID` row names. The optional GDC path
+above replaces those row names with `gene_name`, so the parser supports either
+format.
+
+```{r resolve-common-genes}
+training_input_symbols <- standardize_gene_symbols(
+  rownames(training_expression)
+)
+test_input_symbols <- str_split_fixed(
+  rownames(test_expression),
+  "\\|",
+  2
+)[, 1]
+
+training_gene_map <- resolve_expression_rows(
+  rownames(training_expression),
+  training_input_symbols
+)
+test_gene_map <- resolve_expression_rows(
+  rownames(test_expression),
+  test_input_symbols
+)
+
+training_one_to_one <- training_gene_map %>%
+  filter(is_one_to_one)
+test_one_to_one <- test_gene_map %>%
+  filter(is_one_to_one)
+
+common_gene_symbols <- training_one_to_one$approved_symbol[
+  training_one_to_one$approved_symbol %in%
+    test_one_to_one$approved_symbol
+]
+
+if (length(common_gene_symbols) == 0) {
+  stop("No one-to-one HGNC genes overlap between training and test data.")
+}
+if (anyDuplicated(common_gene_symbols) > 0) {
+  stop("Duplicate HGNC symbols remain in the common gene universe.")
+}
+
+training_row_index <- match(
+  common_gene_symbols,
+  training_one_to_one$approved_symbol
+)
+test_row_index <- match(
+  common_gene_symbols,
+  test_one_to_one$approved_symbol
+)
+
+training_expression_common <- training_expression[
+  match(
+    training_one_to_one$source_gene_id[training_row_index],
+    rownames(training_expression)
+  ),
+  ,
+  drop = FALSE
+]
+test_expression_common <- test_expression[
+  match(
+    test_one_to_one$source_gene_id[test_row_index],
+    rownames(test_expression)
+  ),
+  ,
+  drop = FALSE
+]
+
+rownames(training_expression_common) <- common_gene_symbols
+rownames(test_expression_common) <- common_gene_symbols
+
+stopifnot(
+  identical(
+    rownames(training_expression_common),
+    rownames(test_expression_common)
+  ),
+  !anyDuplicated(rownames(training_expression_common))
+)
+```
+
+Genes that are invariant or fully absent in either dataset are technically
+unusable and are removed before ComBat. Protected status cannot rescue an
+unusable feature.
+
+```{r pre-combat-technical-filter}
+training_variance <- rowVars(training_expression_common)
+test_variance <- rowVars(test_expression_common)
+fully_absent_in_test <- rowSums(abs(test_expression_common)) == 0
+
+technically_usable <- is.finite(training_variance) &
+  is.finite(test_variance) &
+  training_variance > 0 &
+  test_variance > 0 &
+  !fully_absent_in_test
+
+precombat_gene_audit <- tibble(
+  gene_symbol = common_gene_symbols,
+  training_variance,
+  test_variance,
+  fully_absent_in_test,
+  technically_usable
+)
+
+training_expression_common <- training_expression_common[
+  technically_usable,
+  ,
+  drop = FALSE
+]
+test_expression_common <- test_expression_common[
+  technically_usable,
+  ,
+  drop = FALSE
+]
+
+dim(training_expression_common)
+dim(test_expression_common)
+```
+
+# 7. Apply ComBat with oncoPredict
+
+`homogenizeData()` is an internal `oncoPredict` function, so its interface can
+change between package versions. The package version is saved with the final
+output for reproducibility.
+
+```{r combat}
+combat_expression <- oncoPredict:::homogenizeData(
+  testExprMat = test_expression_common,
+  trainExprMat = training_expression_common,
+  batchCorrect = "eb",
+  selection = 2,
+  printOutput = TRUE
+)
+
+training_expression_combat <- combat_expression$train
+test_expression_combat <- combat_expression$test
+
+stopifnot(
+  identical(
+    rownames(training_expression_combat),
+    rownames(test_expression_combat)
+  )
+)
+```
+
+# 8. Apply training-derived model-facing filters
+
+The default retains the top 5,000 genes by training MAD. Alternatively,
+`feature_selection_method = "mad_fraction"` removes the bottom 25% by training
+MAD. Protected cancer-related or drug-target genes are added back if they
+remain technically usable after ComBat.
+
+```{r model-facing-feature-selection}
+protected_gene_symbols <- gene_metadata %>%
+  filter(is_protected_gene) %>%
+  pull(gene_symbol) %>%
+  standardize_gene_symbols() %>%
+  unique()
+
+postcombat_training_variance <- rowVars(training_expression_combat)
+postcombat_test_variance <- rowVars(test_expression_combat)
+postcombat_usable <- is.finite(postcombat_training_variance) &
+  is.finite(postcombat_test_variance) &
+  postcombat_training_variance > 0 &
+  postcombat_test_variance > 0
+
+training_mad <- rowMads(training_expression_combat)
+names(training_mad) <- rownames(training_expression_combat)
+
+if (feature_selection_method == "top_n") {
+  ranked_genes <- names(sort(training_mad, decreasing = TRUE))
+  variability_selected_genes <- head(
+    ranked_genes,
+    min(top_n_variable_genes, length(ranked_genes))
+  )
+} else if (feature_selection_method == "mad_fraction") {
+  mad_cutoff <- quantile(
+    training_mad,
+    probs = fraction_low_mad_to_remove,
+    na.rm = TRUE,
+    names = FALSE
+  )
+  variability_selected_genes <- names(training_mad)[
+    training_mad > mad_cutoff
+  ]
+} else {
+  stop("feature_selection_method must be either top_n or mad_fraction.")
+}
+
+protected_usable_genes <- intersect(
+  rownames(training_expression_combat)[postcombat_usable],
+  protected_gene_symbols
+)
+selected_genes <- rownames(training_expression_combat)[
+  postcombat_usable &
+  rownames(training_expression_combat) %in%
+    union(variability_selected_genes, protected_usable_genes)
+]
+
+training_expression_selected <- training_expression_combat[
+  selected_genes,
+  ,
+  drop = FALSE
+]
+test_expression_selected <- test_expression_combat[
+  selected_genes,
+  ,
+  drop = FALSE
+]
+
+feature_selection_audit <- tibble(
+  gene_symbol = rownames(training_expression_combat),
+  training_mad,
+  postcombat_training_variance,
+  postcombat_test_variance,
+  postcombat_usable,
+  is_protected_gene =
+    gene_symbol %in% protected_gene_symbols,
+  selected_by_variability =
+    gene_symbol %in% variability_selected_genes,
+  retained_for_model =
+    gene_symbol %in% selected_genes
+)
+
+dim(training_expression_selected)
+sum(feature_selection_audit$is_protected_gene)
+sum(
+  feature_selection_audit$is_protected_gene &
+  feature_selection_audit$retained_for_model
+)
+```
+
+# 9. Optionally winsorize extreme genes
+
+Extreme genes are identified using training robust z-scores. The 1st and 99th
+percentile cutoffs are estimated from training data and applied unchanged to
+both training and test matrices. Test values never influence the cutoffs.
+
+```{r winsorize}
+training_gene_medians <- rowMedians(training_expression_selected)
+training_gene_mads <- rowMads(training_expression_selected)
+
+safe_training_mads <- training_gene_mads
+safe_training_mads[safe_training_mads == 0] <- NA_real_
+
+training_robust_z <- sweep(
+  training_expression_selected,
+  1,
+  training_gene_medians,
+  "-"
+)
+training_robust_z <- sweep(
+  training_robust_z,
+  1,
+  safe_training_mads,
+  "/"
+)
+
+maximum_training_robust_z <- rowMaxs(
+  abs(training_robust_z),
+  na.rm = TRUE
+)
+extreme_gene <- is.finite(maximum_training_robust_z) &
+  maximum_training_robust_z > extreme_robust_z_threshold
+
+training_cutoffs <- rowQuantiles(
+  training_expression_selected,
+  probs = c(
+    winsor_lower_probability,
+    winsor_upper_probability
+  )
+)
+lower_training_cutoff <- training_cutoffs[, 1]
+upper_training_cutoff <- training_cutoffs[, 2]
+
+training_expression_winsorized <- training_expression_selected
+test_expression_winsorized <- test_expression_selected
+
+if (winsorize_extreme_genes && any(extreme_gene)) {
+  training_expression_winsorized[extreme_gene, ] <- pmin(
+    pmax(
+      training_expression_selected[extreme_gene, , drop = FALSE],
+      lower_training_cutoff[extreme_gene]
+    ),
+    upper_training_cutoff[extreme_gene]
+  )
+  test_expression_winsorized[extreme_gene, ] <- pmin(
+    pmax(
+      test_expression_selected[extreme_gene, , drop = FALSE],
+      lower_training_cutoff[extreme_gene]
+    ),
+    upper_training_cutoff[extreme_gene]
+  )
+}
+
+winsorization_audit <- tibble(
+  gene_symbol = rownames(training_expression_selected),
+  maximum_training_robust_z,
+  extreme_gene,
+  lower_training_cutoff,
+  upper_training_cutoff,
+  winsorized = winsorize_extreme_genes & extreme_gene
+)
+
+table(winsorization_audit$winsorized)
+```
+
+# 10. Standardize genes using training data
+
+Training means and SDs are used for both matrices. Genes that become invariant
+after winsorization are removed before scaling.
+
+```{r standardize}
+training_gene_means <- rowMeans(training_expression_winsorized)
+training_gene_sds <- rowSds(training_expression_winsorized)
+
+scalable_genes <- is.finite(training_gene_means) &
+  is.finite(training_gene_sds) &
+  training_gene_sds > 0
+
+training_expression_winsorized <- training_expression_winsorized[
+  scalable_genes,
+  ,
+  drop = FALSE
+]
+test_expression_winsorized <- test_expression_winsorized[
+  scalable_genes,
+  ,
+  drop = FALSE
+]
+training_gene_means <- training_gene_means[scalable_genes]
+training_gene_sds <- training_gene_sds[scalable_genes]
+
+training_expression_standardized <- sweep(
+  training_expression_winsorized,
+  1,
+  training_gene_means,
+  "-"
+)
+training_expression_standardized <- sweep(
+  training_expression_standardized,
+  1,
+  training_gene_sds,
+  "/"
+)
+
+test_expression_standardized <- sweep(
+  test_expression_winsorized,
+  1,
+  training_gene_means,
+  "-"
+)
+test_expression_standardized <- sweep(
+  test_expression_standardized,
+  1,
+  training_gene_sds,
+  "/"
+)
+
+stopifnot(
+  identical(
+    rownames(training_expression_standardized),
+    rownames(test_expression_standardized)
+  ),
+  max(abs(rowMeans(training_expression_standardized))) < 1e-8,
+  max(abs(rowSds(training_expression_standardized) - 1)) < 1e-8
+)
+```
+
+# 11. Fit five ridge-regression drug models
+
+Batch correction and feature selection have already been performed, so
+`calcPhenotype()` receives `batchCorrect = "none"` and
+`removeLowVaryingGenes = 0`. The function still verifies and aligns common gene
+and training-sample identifiers internally.
+
+```{r fit-oncopredict-models}
+drug_predictions <- oncoPredict::calcPhenotype(
+  trainingExprData = training_expression_standardized,
+  trainingPtype = training_response,
+  testExprData = test_expression_standardized,
+  batchCorrect = "none",
+  powerTransformPhenotype = TRUE,
+  removeLowVaryingGenes = 0,
+  minNumSamples = minimum_samples,
+  selection = 2,
+  printOutput = TRUE,
+  pcr = FALSE,
+  removeLowVaringGenesFrom = "homogenizeData",
+  report_pc = FALSE,
+  cc = FALSE,
+  rsq = FALSE,
+  folder = FALSE,
+  parallel = FALSE,
+  cores = 1
+)
+
+dim(drug_predictions)
+head(drug_predictions)
+```
+
+# Save example outputs
+
+```{r save-example-outputs}
+example_output_dir <- here("Prepped_Data", "Examples")
+dir.create(example_output_dir, recursive = TRUE, showWarnings = FALSE)
+
+prediction_rds_file <- file.path(
+  example_output_dir,
+  "oncoPredict_TCGA-BRCA_predictions_RFG.rds"
+)
+prediction_csv_file <- file.path(
+  example_output_dir,
+  "oncoPredict_TCGA-BRCA_predictions_RFG.csv"
+)
+preprocessing_audit_file <- file.path(
+  example_output_dir,
+  "oncoPredict_TCGA-BRCA_preprocessing-audit_RFG.rds"
+)
+
+prediction_output <- list(
+  predictions = drug_predictions,
+  drugs = colnames(training_response),
+  training_ccls = training_ccls,
+  test_samples = colnames(test_expression_standardized),
+  model_genes = rownames(training_expression_standardized),
+  test_data_source = "TCGAbiolinks::dataBRCA",
+  test_data_units_note = paste(
+    "Bundled dataBRCA units are not documented as TPM;",
+    test_expression_unit_audit$action
+  ),
+  test_expression_unit_audit = test_expression_unit_audit,
+  oncoPredict_version = as.character(
+    packageVersion("oncoPredict")
+  ),
+  TCGAbiolinks_version = as.character(
+    packageVersion("TCGAbiolinks")
+  )
+)
+
+preprocessing_audit <- list(
+  training_gene_map = training_gene_map,
+  test_gene_map = test_gene_map,
+  precombat_gene_audit = precombat_gene_audit,
+  feature_selection_audit = feature_selection_audit,
+  winsorization_audit = winsorization_audit,
+  test_expression_unit_audit = test_expression_unit_audit,
+  training_gene_means = training_gene_means,
+  training_gene_sds = training_gene_sds,
+  parameters = list(
+    feature_selection_method = feature_selection_method,
+    top_n_variable_genes = top_n_variable_genes,
+    fraction_low_mad_to_remove = fraction_low_mad_to_remove,
+    winsorize_extreme_genes = winsorize_extreme_genes,
+    extreme_robust_z_threshold = extreme_robust_z_threshold,
+    winsor_lower_probability = winsor_lower_probability,
+    winsor_upper_probability = winsor_upper_probability
+  )
+)
+
+write_rds(prediction_output, prediction_rds_file)
+write_csv(
+  as.data.frame(drug_predictions) %>%
+    rownames_to_column("TCGA_sample"),
+  prediction_csv_file
+)
+write_rds(preprocessing_audit, preprocessing_audit_file)
+```
