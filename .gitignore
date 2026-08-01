@@ -7,6 +7,8 @@
 !/Prepped_Data/README.md
 !/Prepped_Data/.gitkeep
 
+/outputs/*
+
 # Large/tabular/binary data artifacts
 *.csv
 *.tsv
