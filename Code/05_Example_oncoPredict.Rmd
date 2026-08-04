@@ -105,11 +105,11 @@ training_response_file <- here(
   "CTRPv2-AUC_from-Simplicity_v1.0_filtered_RFG.rds"
 )
 gene_metadata_file <- here(
-  "Prepped_Data", "Meta", "Omics_meta", "02_Meta_GeneExpression",
+  "Prepped_Data", "Meta", "Gene_meta",
   "gene_metadata.csv"
 )
 hgnc_alias_file <- here(
-  "Prepped_Data", "Meta", "Omics_meta", "02_Meta_GeneExpression",
+  "Prepped_Data", "Meta", "Gene_meta",
   "hgnc_gene_aliases.csv"
 )
 

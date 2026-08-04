@@ -78,7 +78,7 @@ drug_response_file <- here(
   "CTRPv2-AUC_from-Simplicity_v1.0_prepped.csv"
 )
 gene_metadata_file <- here(
-  "Prepped_Data", "Meta", "Omics_meta", "02_Meta_GeneExpression",
+  "Prepped_Data", "Meta", "Gene_meta",
   "gene_metadata.csv"
 )
 
@@ -409,11 +409,11 @@ filtered_csv_file <- here(
   "GeneExpressionMat_DepMap25Q2_filtered_RFG.csv"
 )
 sample_audit_file <- here(
-  "Prepped_Data", "Meta", "Omics_meta",
+  "Prepped_Data", "Meta", "Gene_meta",
   "DepMap25Q2_CTRPv2_sample-universe-audit_RFG.csv"
 )
 gene_audit_file <- here(
-  "Prepped_Data", "Meta", "Omics_meta",
+  "Prepped_Data", "Meta", "Gene_meta",
   "DepMap25Q2_gene-filter-audit_RFG.csv"
 )
 
@@ -428,7 +428,7 @@ attr(filtered_expression_mat, "row_mapping_file") <-
 attr(filtered_expression_mat, "sample_universe_file") <-
   "Prepped_Data/Perturbation/CTRPv2-AUC_from-Simplicity_v1.0_prepped.csv"
 attr(filtered_expression_mat, "gene_metadata_file") <-
-  "Prepped_Data/Meta/Omics_meta/02_Meta_GeneExpression/gene_metadata.csv"
+  "Prepped_Data/Meta/Gene_meta/gene_metadata.csv"
 attr(filtered_expression_mat, "filtering_parameters") <- list(
   minimum_tpm = minimum_tpm,
   minimum_expression_prevalence = minimum_expression_prevalence,

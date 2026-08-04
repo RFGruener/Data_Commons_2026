@@ -18,24 +18,24 @@ expression_source_file <- here(
 )
 
 output_dir <- here(
-  "Prepped_Data", "Meta", "Omics_meta", "02_Meta_GeneExpression"
+  "Prepped_Data", "Meta", "Gene_meta"
 )
 gene_metadata_file <- file.path(output_dir, "gene_metadata.csv")
 gene_metadata_summary_file <- file.path(output_dir, "gene_metadata_summary.csv")
 hgnc_alias_file <- file.path(output_dir, "hgnc_gene_aliases.csv")
 drug_target_mapping_file <- file.path(output_dir, "drug_target_hgnc_mapping.csv")
 
-hgnc_annotation_file <- here("Source_Data/Other/hgnc_complete_set.txt")
+hgnc_annotation_file <- here("Source_Data/HGNC/hgnc_complete_set.txt")
 
 oncokb_gene_file <- here(
-  "Prepped_Data/Meta/Omics_meta/OncoKB_gene-info/cancerGeneList.tsv"
+  "Source_Data/OncoKB/cancerGeneList.tsv"
 )
-hpa_cancer_gene_file <- here(
-  "Prepped_Data/Meta/Omics_meta/Human-Protein-Atlas_gene-info",
-  "protein_class_Cancer-related.tsv"
+hpa_proteinatlas_file <- here(
+  "Source_Data/Human_Protein_Atlas",
+  "proteinatlas.tsv"
 )
 uniprot_cancer_gene_file <- here(
-  "Prepped_Data/Meta/Omics_meta/Uniprot_gene-info",
+  "Source_Data/Uniprot",
   "uniprotkb_keyword_KW_0043_AND_model_org_2025_03_17.tsv"
 )
 
@@ -382,11 +382,18 @@ oncokb_genes <- read_gene_list_if_exists(
 ) %>%
   canonicalize_gene_symbols(hgnc_resolution)
 
-hpa_cancer_genes <- read_gene_list_if_exists(
-  hpa_cancer_gene_file,
-  "Gene",
-  function(x) read_tsv(x, show_col_types = FALSE)
-) %>%
+hpa_proteinatlas <- read_tsv(hpa_proteinatlas_file, show_col_types = FALSE)
+
+if (!all(c("Gene", "Protein class") %in% names(hpa_proteinatlas))) {
+  stop("HPA proteinatlas.tsv must contain `Gene` and `Protein class` columns.")
+}
+
+hpa_cancer_genes <- hpa_proteinatlas %>%
+  filter(str_detect(`Protein class`, fixed("Cancer-related genes"))) %>%
+  pull(Gene) %>%
+  standardize_gene_symbols() %>%
+  discard(~ is.na(.x) || .x == "") %>%
+  unique() %>%
   canonicalize_gene_symbols(hgnc_resolution)
 
 uniprot_cancer_genes <- read_gene_list_if_exists(

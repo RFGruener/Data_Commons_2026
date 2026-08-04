@@ -1,294 +1,310 @@
 ---
-title: "Filter DepMap DEMETER2 RNAi Screening Data - RFG"
+title: "Audit DepMap DEMETER2 RNAi Screening Data - RFG"
 author:
   - "Robert Gruener"
 date: "date_created: 09/01/2025 <br> date_edited: `r format(Sys.time(), '%d %B, %Y')`"
-editor_options: 
-  markdown: 
+editor_options:
+  markdown:
     wrap: 72
 ---
 
-# Filter DEMETER2 - RFG
+# Audit DEMETER2 - RFG
 
-My preferences:
+This file builds a gene-level audit table for the prepped DepMap DEMETER2 RNAi
+matrix. The goal is to make RNAi target filtering transparent and adjustable
+rather than saving only one filtered matrix.
 
-1.  Ensure there are at least 5 CCL that have an effect (-0.5 or less)
-2.  Remove genes that have most of the values above 0
-3.  Remove potential HK genes (genes with most of the dependencies below
-    -0.5) Note: Few potential HK genes were removed. MTOR and XPO1 both
-    are realistic cancer targets but cannot be easily separated from the
-    other standard definition of HK genes
-4.  Artificially lessen the values above 0
-5.  Ensure there is enough variance
+The canonical input remains `mat_demeter` from
+`DEMETER2_DepMap_25Q2_prepped.Rdata`. The audit table records the values needed
+for the previous RNAi filtering decisions and adds druggability annotations from
+the Human Protein Atlas lists saved during prep.
 
-```{r}
-knitr::opts_chunk$set(message = FALSE, warning = FALSE)
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(message = FALSE, warning = FALSE, cache = FALSE)
 knitr::opts_knit$set(root.dir = here::here())
-knitr::opts_chunk$set(warning = FALSE, message = FALSE, cache = T)
+
 library(here)
 library(tidyverse)
-library(readxl)
 
-load(file = here("Prepped_Data/Perturbation/DEMETER2_DepMap_25Q2_prepped.Rdata"))
-druggable_proteins <- c(FDA_targets, potential_targets)
-nCCL <- colSums(!is.na(mat_demeter)) 
+source(here("Code", "rnai_filter_helpers.R"))
 ```
 
-## Remove Positive KD Effects
+## Load Prepped RNAi Data
 
-```{r}
-dim(mat_demeter) #701 by 16836
-filtered_demeter2 <- mat_demeter
-# Filter out genes (columns) where over half the values are above 
-nCCL <- colSums(!is.na(filtered_demeter2))
-filtered_demeter2 <- filtered_demeter2[, colSums(filtered_demeter2 > 0, na.rm = TRUE) <= nCCL / 2]
+```{r load-prepped-rnai}
+load(file = here(
+  "Prepped_Data", "Perturbation",
+  "DEMETER2_DepMap_25Q2_prepped.Rdata"
+))
 
-dim(filtered_demeter2) #701 by 9939, removed ~7000 genes
+validate_demeter2_matrix(mat_demeter)
 
+druggable_proteins <- union(FDA_targets, potential_targets)
+
+tibble(
+  Object = c("mat_demeter", "FDA_targets", "potential_targets"),
+  Rows = c(nrow(mat_demeter), NA_integer_, NA_integer_),
+  Columns_or_Length = c(ncol(mat_demeter), length(FDA_targets), length(potential_targets))
+)
 ```
 
-## Remove HouseKeeping Genes
+## Default RNAi Filter Settings
 
-```{r}
-#check what MTOR and XPO1 look like
-hist(filtered_demeter2[, "MTOR"])
-hist(filtered_demeter2[, "XPO1"])
+These settings reproduce the preferred RNAi target-selection logic while keeping
+the thresholds visible. Projects can reuse these defaults or pass modified
+thresholds to `filter_demeter2_by_audit()`.
 
-nCCL <- colSums(!is.na(filtered_demeter2))
-potential_hk_genes <- colSums(filtered_demeter2 <= -0.5, na.rm = TRUE) >= nCCL*0.91 #has to be above 0.89 to not filter out XPO1
-potential_hk_genes[names(potential_hk_genes) == "XPO1"]
-potential_hk_genes[names(potential_hk_genes) == "MTOR"]
+```{r default-thresholds}
+rnai_filter_defaults <- list(
+  max_positive_fraction = 0.50,
+  max_dependency_fraction_for_housekeeping = 0.91,
+  min_CCL = 301,
+  dependency_threshold = -0.5,
+  min_CCL_with_dependency = 15,
+  shrink_positive_values = TRUE,
+  positive_transform_target_max = 0.3
+)
 
-filtered_demeter2 <- filtered_demeter2[, colnames(filtered_demeter2)[!potential_hk_genes]]
+validate_rnai_filter_thresholds(rnai_filter_defaults)
 
-dim(filtered_demeter2) #701 by 9677, only removed like 200 genes
-
+tibble(
+  Threshold = names(rnai_filter_defaults),
+  Value = map_chr(rnai_filter_defaults, as.character)
+)
 ```
 
-## Number of CCL
+## Build Gene-Level Audit Table
 
-Remove some genes that were tested in less than 300 CCL
+The audit table is intentionally built directly in this notebook so the logic is
+visible at the point where the audit artifact is produced.
 
-```{r}
-nCCL <- colSums(!is.na(filtered_demeter2))
-hist(nCCL)
-filtered_demeter2 <- filtered_demeter2[, nCCL > 300]
+```{r build-rnai-gene-audit}
+collapse_filter_reasons <- function(
+    passes_positive_value_filter,
+    passes_housekeeping_filter,
+    passes_min_CCL_filter,
+    passes_min_KD_effect_filter
+) {
+  reasons <- c(
+    if (!passes_positive_value_filter) "too_many_positive_values",
+    if (!passes_housekeeping_filter) "housekeeping_like_dependency",
+    if (!passes_min_CCL_filter) "insufficient_CCL_coverage",
+    if (!passes_min_KD_effect_filter) "insufficient_KD_effect_count"
+  )
 
-dim(filtered_demeter2) #701 by 9289, removed ~400 genes
-```
+  if (length(reasons) == 0) {
+    return("passes_default_filter")
+  }
 
-## Shrink Positive KD Effects
-
-Rationale: I'm going to apply a transform only to the positive values
-because they aren't particularly interpretable. The values indicate that
-KD of these And limit it so that largest value in the transformed
-dataset is 0.4 This value is arbitrary.
-
-```{r}
-# Define the punitive transformation
-punitive_transform <- function(x, max_val, target_val) {
-  scale_factor <- log1p(max_val) / target_val  # Calculate scaling factor
-  log1p(x) / scale_factor                      # Apply scaled log transformation
+  paste(reasons, collapse = "; ")
 }
 
-# Apply the transformation only to positive values
-max_positive <- max(filtered_demeter2, na.rm = TRUE)  # Find the max positive value
-target_value <- 0.3                                # Define the target value for max
-temp <- filtered_demeter2
-temp[!is.na(filtered_demeter2) & filtered_demeter2 > 0] <- #replace only the positive non-NA values
-  punitive_transform(filtered_demeter2[!is.na(filtered_demeter2) & filtered_demeter2 > 0], max_positive, target_value)
+rnai_gene_audit <- tibble(
+  gene = colnames(mat_demeter),
+  n_CCL = colSums(!is.na(mat_demeter)),
+  n_positive_values = colSums(mat_demeter > 0, na.rm = TRUE),
+  n_values_lte_neg_0_5 = colSums(
+    mat_demeter <= rnai_filter_defaults$dependency_threshold,
+    na.rm = TRUE
+  ),
+  FDA_target = gene %in% FDA_targets,
+  potential_target = gene %in% potential_targets,
+  druggable_target = gene %in% druggable_proteins
+) %>%
+  mutate(
+    pct_positive_values = if_else(
+      n_CCL > 0,
+      100 * n_positive_values / n_CCL,
+      NA_real_
+    ),
+    pct_values_lte_neg_0_5 = if_else(
+      n_CCL > 0,
+      100 * n_values_lte_neg_0_5 / n_CCL,
+      NA_real_
+    ),
+    passes_positive_value_filter =
+      n_positive_values <= n_CCL * rnai_filter_defaults$max_positive_fraction,
+    passes_housekeeping_filter =
+      n_values_lte_neg_0_5 <
+      n_CCL * rnai_filter_defaults$max_dependency_fraction_for_housekeeping,
+    passes_min_CCL_filter = n_CCL >= rnai_filter_defaults$min_CCL,
+    passes_min_KD_effect_filter =
+      n_values_lte_neg_0_5 >= rnai_filter_defaults$min_CCL_with_dependency,
+    passes_default_filter =
+      passes_positive_value_filter &
+      passes_housekeeping_filter &
+      passes_min_CCL_filter &
+      passes_min_KD_effect_filter
+  ) %>%
+  rowwise() %>%
+  mutate(
+    default_filter_reason = collapse_filter_reasons(
+      passes_positive_value_filter,
+      passes_housekeeping_filter,
+      passes_min_CCL_filter,
+      passes_min_KD_effect_filter
+    )
+  ) %>%
+  ungroup() %>%
+  select(
+    gene,
+    n_CCL,
+    n_positive_values,
+    pct_positive_values,
+    n_values_lte_neg_0_5,
+    pct_values_lte_neg_0_5,
+    FDA_target,
+    potential_target,
+    druggable_target,
+    passes_positive_value_filter,
+    passes_housekeeping_filter,
+    passes_min_CCL_filter,
+    passes_min_KD_effect_filter,
+    passes_default_filter,
+    default_filter_reason
+  )
+
+rnai_gene_audit
 ```
 
-Let's see how this transform worked...
+## Summarize Default Filter Behavior
 
-```{r}
-hist(temp[, "TP53"])
-hist(filtered_demeter2[, "TP53"])
+```{r summarize-default-filter}
+rnai_filter_summary <- tibble(
+  Metric = c(
+    "Total RNAi genes",
+    "Pass positive-value filter",
+    "Pass housekeeping-like filter",
+    "Pass minimum CCL filter",
+    "Pass minimum KD-effect filter",
+    "Pass all default filters",
+    "FDA targets passing all default filters",
+    "Potential targets passing all default filters",
+    "Druggable targets passing all default filters"
+  ),
+  Count = c(
+    nrow(rnai_gene_audit),
+    sum(rnai_gene_audit$passes_positive_value_filter),
+    sum(rnai_gene_audit$passes_housekeeping_filter),
+    sum(rnai_gene_audit$passes_min_CCL_filter),
+    sum(rnai_gene_audit$passes_min_KD_effect_filter),
+    sum(rnai_gene_audit$passes_default_filter),
+    sum(rnai_gene_audit$passes_default_filter & rnai_gene_audit$FDA_target),
+    sum(rnai_gene_audit$passes_default_filter & rnai_gene_audit$potential_target),
+    sum(rnai_gene_audit$passes_default_filter & rnai_gene_audit$druggable_target)
+  )
+)
 
-table(temp[, "TP53"] - filtered_demeter2[, "TP53"] > 0)
-cor(x = temp[, "TP53"], y = filtered_demeter2[, "TP53"], method = "spearman")
-plot(y = temp[, "TP53"], x = filtered_demeter2[, "TP53"], ylim = c(-1, 2)) + 
-  abline(a = 0, b = 1)
+rnai_filter_reason_summary <- rnai_gene_audit %>%
+  separate_rows(default_filter_reason, sep = "; ") %>%
+  count(default_filter_reason, name = "Genes") %>%
+  arrange(desc(Genes), default_filter_reason)
 
-hist(temp[, "MTOR"])
-hist(filtered_demeter2[, "MTOR"])
+rnai_target_summary <- rnai_gene_audit %>%
+  summarise(
+    FDA_targets_in_mat_demeter = sum(FDA_target),
+    potential_targets_in_mat_demeter = sum(potential_target),
+    druggable_targets_in_mat_demeter = sum(druggable_target),
+    FDA_targets_passing_default_filter = sum(FDA_target & passes_default_filter),
+    potential_targets_passing_default_filter =
+      sum(potential_target & passes_default_filter),
+    druggable_targets_passing_default_filter =
+      sum(druggable_target & passes_default_filter)
+  )
 
-hist(temp[, "KRAS"])
-hist(filtered_demeter2[, "KRAS"])
-
-hist(temp[, "ERBB2"])
-hist(filtered_demeter2[, "ERBB2"])
+rnai_filter_summary
+rnai_filter_reason_summary
+rnai_target_summary
 ```
 
-The shrinking does exactly what I want, it shrinks the values above 0, with the largest shrinkage happening for the largest values.
-But it maintains the correct ordering of the values. 
+## Generate A Default Matrix On Demand
 
-```{r}
-filtered_demeter2 <- temp
+This chunk demonstrates the behavioral model without making the default filtered
+matrix the canonical RNAi artifact. Downstream projects should load the prepped
+matrix plus the audit table and call `filter_demeter2_by_audit()` with explicit
+thresholds.
+
+```{r default-matrix-preview}
+default_filtered_demeter2 <- filter_demeter2_by_audit(
+  mat_demeter = mat_demeter,
+  rnai_gene_audit = rnai_gene_audit,
+  thresholds = rnai_filter_defaults
+)
+
+tibble(
+  Matrix = c("mat_demeter", "default_filtered_demeter2"),
+  CCLs = c(nrow(mat_demeter), nrow(default_filtered_demeter2)),
+  Genes = c(ncol(mat_demeter), ncol(default_filtered_demeter2))
+)
 ```
 
+## Save Audit Artifacts
 
-# Effect Filters
+The legacy filtered matrix file is not overwritten here. It remains available
+for projects that already depend on
+`Prepped_Data/Perturbation/DEMETER2_DepMap_25Q2_filtered_RFG.Rdata`.
 
-Having 9000 perturbations to model is still way too many. I don't want
-to provide a list that is mostly things we aren't interested in. I don't
-want to exclude things that may be of interest (since I don't know how
-to make that determination)
+```{r save-audit-artifacts}
+rnai_default_filtered_genes <- rnai_gene_audit %>%
+  filter(passes_default_filter) %>%
+  pull(gene)
 
-So I'm coming up with some potential criteria of have some values of at
-least -0.5 because that is what DepMap uses.
+rnai_helper_function_names <- c(
+  "validate_demeter2_matrix",
+  "validate_rnai_filter_thresholds",
+  "transform_positive_demeter2_values",
+  "filter_demeter2_by_audit"
+)
+rnai_helper_environment <- new.env(parent = baseenv())
 
-```{r}
-#first get the genes that have at least 5 CCL with a KD effect of at least -0.5
-KD_threshold <- colSums(filtered_demeter2 <= -0.5, na.rm = TRUE)
-table(KD_threshold)
-
-var_effect <- apply(filtered_demeter2, MARGIN = 2, FUN = var, na.rm = TRUE)
-
-plot(KD_threshold, var_effect)
-
-```
-
-From here, it is clear that the variance doesn't change that much. Just
-having a criteria for "meaningful" I think would be enough.
-
-```{r}
-genes_with_KD_effects <- colSums(filtered_demeter2 <= -0.5, na.rm = TRUE) >= 5
-
-#check how many genes this is: 6469, about 70% of the values remaining, which is a good first filter, I think 
-sum(genes_with_KD_effects)
-sum(genes_with_KD_effects)/length(genes_with_KD_effects)
-
-FDA_targets_KD_effects <- genes_with_KD_effects[names(genes_with_KD_effects) %in% FDA_targets]
-table(FDA_targets_KD_effects) #interestingly, this would also remove about a fourth of all the FDA approved targets off the bat
-```
-
-Let's try to plot to see how the "average" density looks
-
-```{r}
-no_KD_effects <- KD_threshold <= 5
-minimal_KD_effects <- KD_threshold < 15 & KD_threshold > 5
-moderate_KD_effects <- KD_threshold >= 15
-
-
-plot(density(na.omit(c(filtered_demeter2[,no_KD_effects]))))
-plot(density(na.omit(c(filtered_demeter2[,minimal_KD_effects]))))
-plot(density(na.omit(c(filtered_demeter2[,moderate_KD_effects]))))
-
-
-hist(na.omit(c(filtered_demeter2[,no_KD_effects])))
-hist(na.omit(c(filtered_demeter2[,minimal_KD_effects])))
-hist(na.omit(c(filtered_demeter2[,moderate_KD_effects])))
-
-
-```
-
-```{r}
-density_list <- apply(filtered_demeter2[,no_KD_effects], MARGIN = 2, FUN = density, na.rm = TRUE)
-
-```
-
-```{r}
-X = filtered_demeter2
-thresh = -0.5
-# 1) Count how many samples exceed the threshold for each outcome (column)
-n_above <- colSums(filtered_demeter2 > thresh, na.rm = TRUE)
-
-# 2) Bucket outcomes by counts
-Group <- ifelse(n_above < 5, "Low (<5)",
-         ifelse(n_above <= 15, "Medium (5-15)",
-         ifelse(n_above > 15, "High (>20)", "Other (16-20)")))
-# If you prefer to INCLUDE 16–20 in High, do this instead:
-# Group[n_above >= 16] <- "High (>=16)"
-
-# 3) Build a common x-grid for densities (so we can average them)
-rng <- range(X, na.rm = TRUE)
-n_grid <- 512L
-xgrid <- seq(rng[1], rng[2], length.out = n_grid)
-
-# (Optional but recommended) use a common bandwidth across all outcomes
-bw_common <- stats::bw.nrd0(as.numeric(X[is.finite(X)]))
-
-# Helper to get a column’s density on the common grid; skip degenerate cols
-col_density <- function(v) {
-  v <- v[is.finite(v)]
-  if (length(unique(v)) < 2L) return(rep(NA_real_, n_grid))
-  density(v, from = rng[1], to = rng[2], n = n_grid, bw = bw_common)$y
+for (rnai_helper_function_name in rnai_helper_function_names) {
+  assign(
+    rnai_helper_function_name,
+    get(rnai_helper_function_name),
+    envir = rnai_helper_environment
+  )
 }
 
-# 4) Compute densities for every outcome (column)
-dens_mat <- sapply(seq_len(ncol(X)), function(j) col_density(X[, j]))
+for (rnai_helper_function_name in rnai_helper_function_names) {
+  rnai_helper_function <- get(
+    rnai_helper_function_name,
+    envir = rnai_helper_environment
+  )
+  environment(rnai_helper_function) <- rnai_helper_environment
+  assign(
+    rnai_helper_function_name,
+    rnai_helper_function,
+    envir = rnai_helper_environment
+  )
+  assign(rnai_helper_function_name, rnai_helper_function)
+}
 
-# 5) Average densities within each group
+write_csv(
+  rnai_gene_audit,
+  file = here(
+    "Prepped_Data", "Meta", "Perturbation_meta",
+    "DEMETER2_DepMap_25Q2_RNAi-gene-audit_RFG.csv"
+  )
+)
 
-avg_by_group <- list()
-avg_by_group[[1]] <- rowMeans(dens_mat[,no_KD_effects], na.rm = TRUE)
-avg_by_group[[2]] <- rowMeans(dens_mat[, minimal_KD_effects], na.rm = TRUE)
-avg_by_group[[3]] <- rowMeans(dens_mat[, moderate_KD_effects], na.rm = TRUE)
-names(avg_by_group) <- c("Minimal", "Low", "Moderate")
-
-
-# 6) Create DF for plotting the group-average densities
-plot_df <- do.call(rbind, lapply(names(avg_by_group), function(g) {
-  data.frame(x = xgrid, y = avg_by_group[[g]], Group = g)
-}))
-
-# If you prefer base plotting:
-# matplot(xgrid, do.call(cbind, avg_by_group), type = "l", lwd = 2,
-#         xlab = "Outcome value", ylab = "Average density")
-# legend("topright", legend = names(avg_by_group), lwd = 2, col = 1:3)
-
-
-ggplot(na.omit(plot_df), aes(x = x, y = y, color = Group)) +
-  geom_line(linewidth = 1.1) +
-  labs(title = "Average density per outcome group",
-       x = "Outcome value", y = "Average density") +
-  theme_bw()
-```
-
-### Variances
-
-```{r}
-original_variances <- apply(mat_demeter, MARGIN = 2, var, na.rm = TRUE)
-filtered_variances <- apply(filtered_demeter2, MARGIN = 2, var, na.rm = TRUE)
-moderate_variances <- apply(filtered_demeter2[,moderate_KD_effects], MARGIN = 2, var, na.rm = TRUE)
-targetable_variances <- apply(mat_demeter[, druggable_proteins[druggable_proteins %in% colnames(mat_demeter)]], MARGIN = 2, var, na.rm = TRUE)
-hist(targetable_variances)
-hist(original_variances)
-hist(filtered_variances)
-hist(moderate_variances)
-
-```
-
-Overall, it honestly looks like including at least 15 CCL with a value
-of less than -0.5 really helped with variance Just made sure some values
-were below -0.5. That essentially did the work for me where afterwards,
-the *variances* were pretty good.
-
-I couldn't remove *housekeeping genes* necessarily because overall the
-FDA approved drugs and anything I could come up with to define HK genes
-overlapped with drugs someone might be interested in.
-
-Also, there weren't that many *values over 0.5*. The values above 0
-aren't super interpretable (I don't want the model to interpret them and
-try to explain that variance), so I might change that when I run the
-imputations.
-
-```{r}
-minimalKDeffect_RNAi <- names(no_KD_effects)[no_KD_effects]
-lowKDeffect_RNAi <- names(minimal_KD_effects)[minimal_KD_effects]
-okayKDeffect_RNAi <- names(moderate_KD_effects)[moderate_KD_effects]
-
-onlygood <- filtered_demeter2[, okayKDeffect_RNAi]
-```
-
-## Save the filtered data
-
-```{r}
-save(filtered_demeter2, 
-     FDA_targets, potential_targets, 
-     minimalKDeffect_RNAi, lowKDeffect_RNAi, okayKDeffect_RNAi,
-     file = here("Prepped_Data/Perturbation/DEMETER2_DepMap_25Q2_filtered_RFG.Rdata"))
-
-write.csv(onlygood, file = here("Prepped_Data/Perturbation/DEMETER2_DepMap_25Q2_filtered_RFG_Subset-15KDeffectThreshold.csv"))
+save(
+  mat_demeter,
+  FDA_targets,
+  potential_targets,
+  druggable_proteins,
+  rnai_filter_defaults,
+  rnai_gene_audit,
+  rnai_filter_summary,
+  rnai_filter_reason_summary,
+  rnai_target_summary,
+  rnai_default_filtered_genes,
+  validate_demeter2_matrix,
+  validate_rnai_filter_thresholds,
+  filter_demeter2_by_audit,
+  transform_positive_demeter2_values,
+  file = here(
+    "Prepped_Data", "Perturbation",
+    "DEMETER2_DepMap_25Q2_RNAi-audit_RFG.Rdata"
+  )
+)
 ```

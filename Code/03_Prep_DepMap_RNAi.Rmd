@@ -46,12 +46,23 @@ RNAi <- meta_CCL %>% select(CCL_ID, DepMap_ID) %>% left_join(demeter2, .) %>% se
 Using the Protein Atlas's list, identify proteins that are druggable
 
 ```{r}
-FDA_approved_proteins <- read_tsv(file = here("Source_Data/Other/Human_Protein_Atlas/protein_class_FDA.tsv"))
+hpa_proteinatlas <- read_tsv(
+  file = here("Source_Data/Human_Protein_Atlas/proteinatlas.tsv")
+)
 
-Drug_potential_proteins <- read_tsv(file = here("Source_Data/Other/Human_Protein_Atlas/protein_class_Potential.tsv"))
+if (!all(c("Gene", "Protein class") %in% names(hpa_proteinatlas))) {
+  stop("HPA proteinatlas.tsv must contain `Gene` and `Protein class` columns.")
+}
 
-FDA_targets <- FDA_approved_proteins$Gene
-potential_targets <- Drug_potential_proteins$Gene
+FDA_targets <- hpa_proteinatlas %>%
+  filter(str_detect(`Protein class`, fixed("FDA approved drug targets"))) %>%
+  pull(Gene) %>%
+  unique()
+
+potential_targets <- hpa_proteinatlas %>%
+  filter(str_detect(`Protein class`, fixed("Potential drug targets"))) %>%
+  pull(Gene) %>%
+  unique()
 
 druggable_proteins <- c(FDA_targets, potential_targets)
 
@@ -88,4 +99,3 @@ write.csv(mat_demeter,
 Subset RNAi to list so the KD information has a knockdown effect in at
 least 5 CCLs (KD effect of -0.5 or greater), has enough cell lines, is
 variable enough, and has druggable protein list.
-

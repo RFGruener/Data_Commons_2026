@@ -74,6 +74,10 @@ dir.create(here("Source_Data/Cellosaurus"))
 
 ```{r create directory structure}
 dir.create(here("Source_Data/Other"))
+dir.create(here("Source_Data/HGNC"))
+dir.create(here("Source_Data/Human_Protein_Atlas"))
+dir.create(here("Source_Data/OncoKB"))
+dir.create(here("Source_Data/Uniprot"))
 ```
 
 
@@ -91,7 +95,7 @@ dir.create(here("Prepped_Data/Meta"))
 
 dir.create(here("Prepped_Data/Meta/CCL_meta"))
 dir.create(here("Prepped_Data/Meta/CCL_meta/Extra"))
-dir.create(here("Prepped_Data/Meta/Omics_meta"))
+dir.create(here("Prepped_Data/Meta/Gene_meta"))
 dir.create(here("Prepped_Data/Meta/Perturbation_meta"))
 
 ```
